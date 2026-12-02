@@ -1,0 +1,294 @@
+# Project Blueprint: Near-Real-Time Multi-Vendor E-Commerce Lakehouse
+
+## 1. Project Overview & Goal
+Build an end-to-end, multi-vendor e-commerce data engineering pipeline operating on **100% free-tier cloud infrastructure**:
+- **Local Data Generation & CDC:** Dockerized PostgreSQL + Debezium Server + Multi-threaded Python Simulator.
+- **Message Broker:** Aiven Cloud Kafka (Free Tier, `SASL_SSL` / `SCRAM-SHA-256`).
+- **Processing & Lakehouse:** Apache Spark (Databricks Runtime + Photon) on Databricks Free Edition with Unity Catalog & Delta Lake Medallion Architecture, plus local IDE execution via **Databricks Connect**.
+- **Local Storage Protection:** Automated WAL capping (`max_slot_wal_keep_size`), replication-slot health and lag verification (`pg_replication_slots`), and physical disk space reclamation (`DELETE` + `VACUUM FULL` with `skipped.operations=d` in Debezium).
+
+**Freshness:** Spark jobs run in `availableNow` drain mode, so the lakehouse is as fresh as the job schedule (near-real-time, not continuous streaming).
+
+### Free-tier constraints that shape the design
+| Constraint | Consequence in this design |
+|---|---|
+| Aiven free Kafka: **5 topics, 2 partitions each**, no managed Kafka Connect | Debezium Server (no internal topics) + all CDC tables routed into **one** topic. Topic budget: 4 of 5 (see 3D). |
+| Aiven free Kafka: throughput cap (docs say 125 KiB/s each way; marketing pages say 250) and fixed, short retention (about 3 days, unconfirmed) | Simulator is rate-limited; Debezium JSON schemas are disabled; Bronze job must run at least daily. |
+| Databricks Free Edition: serverless only, daily quota, **outbound internet restricted to an unpublished allowlist** | Kafka reachability is tested first (Step 0). If blocked, use the file-landing fallback (Section 8). |
+| Databricks Free Edition: default catalog is `workspace` (not `main`) | Catalog is configurable; default `workspace`. |
+
+---
+
+## 2. Target Repository Structure
+Claude Code must create the following directory and file layout:
+
+```text
+ecommerce-lakehouse/
+├── .env.example                 # Template for Aiven Kafka, Postgres & Databricks Connect credentials
+├── .gitignore                   # Ignores .env and certs/
+├── certs/                       # Aiven project CA (ca.pem) downloaded by the user; never committed
+├── docker-compose.yml           # Local Postgres 16 (logical WAL) + Debezium Server 2.7
+├── postgres/
+│   └── schema.sql               # Complete multi-vendor e-commerce DDL
+├── debezium/
+│   └── application.properties   # Debezium Server config (Postgres source -> Aiven Kafka sink)
+├── simulator/
+│   ├── requirements.txt         # confluent-kafka, psycopg2-binary, faker, python-dotenv
+│   ├── config.py                # Loads environment variables, simulation weights and rate limits
+│   ├── create_topics.py         # Pre-creates the 4 Kafka topics (2 partitions each)
+│   ├── seed_master_data.py      # Seeds sellers, categories, products, variants, offers, inventory, customers
+│   └── simulator.py             # Multi-threaded simulator (Direct Kafka streams + Postgres CDC + Physical Disk Cleanup)
+└── databricks/
+    ├── requirements-spark.txt            # databricks-connect (for local VS Code -> Databricks Spark execution)
+    ├── 00_kafka_smoke_test.py            # Step 0: proves serverless can reach Aiven Kafka
+    ├── 01_setup_unity_catalog.sql        # Creates bronze, silver, gold schemas & checkpoint volume
+    ├── 02_bronze_kafka_ingestion.py      # Spark Structured Streaming from Aiven Kafka (trigger availableNow=True)
+    ├── 03_silver_cdc_and_streams.py      # Delta MERGE upserts for Debezium CDC + Clickstream deduplication
+    └── 04_gold_star_schema_analytics.sql # Dimensional Star Schema (dim_*, fact_*, seller scorecards, funnel)
+```
+
+---
+
+## 3. Infrastructure & Environment Configuration
+
+### A. Environment Variables (`.env.example`)
+```env
+# Local PostgreSQL
+POSTGRES_HOST=localhost
+POSTGRES_PORT=5432
+POSTGRES_DB=ecommerce
+POSTGRES_USER=ecom_user
+POSTGRES_PASSWORD=ecom_password
+
+# Aiven Cloud Kafka (SASL/SSL)
+AIVEN_BOOTSTRAP_SERVERS=kafka-a4ab090-musa786ps4-4467.c.aivencloud.com:<SASL_PORT>
+AIVEN_SASL_USERNAME=avnadmin
+AIVEN_SASL_PASSWORD=<YOUR_AIVEN_PASSWORD>
+AIVEN_SECURITY_PROTOCOL=SASL_SSL
+AIVEN_SASL_MECHANISM=SCRAM-SHA-256
+AIVEN_CA_CERT_PATH=./certs/ca.pem          # Aiven project CA, downloaded from the Aiven console
+
+# Simulator limits (keep under the Aiven free-tier throughput cap)
+SIM_MAX_KAFKA_KB_PER_SEC=80
+PURGE_ENABLED=true
+PURGE_MIN_AGE_MINUTES=5
+
+# Databricks
+DATABRICKS_CATALOG=workspace
+# Optional: Local VS Code -> Databricks Spark Execution (Databricks Connect)
+DATABRICKS_HOST=https://<YOUR_DATABRICKS_WORKSPACE_URL>
+DATABRICKS_TOKEN=<YOUR_DATABRICKS_PAT>
+DATABRICKS_SERVERLESS_COMPUTE_ID=auto
+```
+
+### B. `docker-compose.yml` Specifications
+1. **`postgres` (`postgres:16-alpine`)**:
+   - Mount `./postgres/schema.sql` to `/docker-entrypoint-initdb.d/schema.sql`.
+   - **Named volume `pgdata`** for `/var/lib/postgresql/data`.
+   - Start command flags to support Debezium CDC and prevent disk exhaustion:
+     - `-c wal_level=logical`
+     - `-c max_slot_wal_keep_size=512MB`
+     - `-c autovacuum_naptime=10s`
+     - `-c autovacuum_vacuum_scale_factor=0.05`
+2. **`debezium` (`quay.io/debezium/server:2.7`)**:
+   - Depends on `postgres` healthcheck. Connects to Postgres at hostname `postgres` (not `localhost`).
+   - Mount `./debezium/application.properties` into `/debezium/conf/`, `./certs` read-only into `/certs`, and a **named volume `dbz_data`** at `/debezium/data` (file-based offsets).
+   - Expose port `8080` (health endpoint `/q/health`).
+   - Pass Aiven and Postgres credentials as environment variables; the properties file references them as `${VAR}`.
+   - **Reset rule:** `pgdata` and `dbz_data` must always be deleted together (`docker compose down -v`). Deleting only one leaves the stored offset and the replication slot out of sync.
+
+### C. `debezium/application.properties` Specifications
+Debezium Server replaces Kafka Connect because Connect needs 3 internal topics, which does not fit the 5-topic limit.
+
+**Source (`debezium.source.*`)**
+- `connector.class`: `io.debezium.connector.postgresql.PostgresConnector`
+- `plugin.name`: `pgoutput`
+- `slot.name`: `debezium` *(set explicitly; the purger queries this name)*
+- `publication.autocreate.mode`: `filtered`
+- `topic.prefix`: `ecom_cdc`
+- `decimal.handling.mode`: `string` *(money stays exact; Silver casts to `DECIMAL(18,2)`)*
+- **`skipped.operations`: `d`** *(Critical: ignores physical purge `DELETE` events from the local cleanup worker so Databricks Silver tables retain 100% of historical records; business cancellations use `UPDATE order_status = 'CANCELLED'`)*
+- `table.include.list`: all 20 public transactional and master tables (not `debezium_heartbeat`).
+- `heartbeat.interval.ms`: `10000` and `heartbeat.action.query`: `INSERT INTO public.debezium_heartbeat (id, ts) VALUES (1, now()) ON CONFLICT (id) DO UPDATE SET ts = now()` *(keeps `confirmed_flush_lsn` advancing when WAL comes from `VACUUM FULL` or other non-captured activity; without it the purger's lag check never clears)*
+- `offset.storage.file.filename`: `/debezium/data/offsets.dat`, `offset.flush.interval.ms`: `5000`
+
+**Single-topic routing (`debezium.transforms.*`)**
+- `transforms`: `route`
+- `route.type`: `io.debezium.transforms.ByLogicalTableRouter`
+- `route.topic.regex`: `ecom_cdc\.public\.(.*)`
+- `route.topic.replacement`: `ecom_cdc.all`
+- The router adds the source table to the message key, so per-row ordering is preserved within a partition. Silver reads the table name from `source.table`.
+
+**Format**
+- `debezium.format.key`: `json`, `debezium.format.value`: `json`, with `schemas.enable=false` for both *(embedded schemas would multiply message size against the throughput cap)*.
+
+**Sink (`debezium.sink.*`)**
+- `type`: `kafka`
+- `kafka.producer.bootstrap.servers`, `security.protocol=SASL_SSL`, `sasl.mechanism=SCRAM-SHA-256`, `sasl.jaas.config` using `org.apache.kafka.common.security.scram.ScramLoginModule`
+- `kafka.producer.ssl.truststore.type=PEM`, `kafka.producer.ssl.truststore.location=/certs/ca.pem`
+- `kafka.producer.key.serializer` / `value.serializer`: `org.apache.kafka.common.serialization.StringSerializer`
+
+### D. Kafka Topic Budget (`simulator/create_topics.py`)
+Topics are created explicitly (do not rely on auto-creation), 2 partitions each:
+
+| # | Topic | Producer |
+|---|---|---|
+| 1 | `ecommerce.clickstream` | Simulator Worker 1 |
+| 2 | `ecommerce.seller_events` | Simulator Worker 2 |
+| 3 | `ecom_cdc.all` | Debezium Server (all tables) |
+| 4 | `__debezium-heartbeat.ecom_cdc` | Debezium Server heartbeats |
+| 5 | *(spare)* | |
+
+All Kafka clients (simulator, topic script) set `ssl.ca.location` to `AIVEN_CA_CERT_PATH`.
+
+---
+
+## 4. Wide-Angle E-Commerce Data Model (`postgres/schema.sql`)
+Implement a normalized multi-vendor marketplace schema of **20 captured tables across 6 domains** (Indian market localization: INR currency, GSTINs, Indian cities/tiers, UPI/COD/Card payments, Delhivery/BlueDart couriers).
+
+Conventions: money columns are `NUMERIC(18,2)`; all timestamp columns are `TIMESTAMPTZ` (Debezium emits them as ISO-8601 strings).
+
+1. **Catalog & Sellers:**
+   - `sellers` (`seller_id` PK, `business_name`, `gstin`, `seller_tier`, `commission_rate`, `warehouse_city`, `warehouse_state`, `rating`, `account_status`, `onboarded_at`, `updated_at`)
+   - `categories` (`category_id` PK, `category_name`, `parent_category_id`)
+   - `products` (`product_id` PK, `category_id` FK, `product_name`, `brand`, `base_mrp`, `created_at`)
+   - `product_variants` (`variant_id` PK, `product_id` FK, `sku_code`, `color`, `size`, `weight_grams`)
+   - `seller_offers` (`offer_id` PK, `seller_id` FK, `variant_id` FK, `offer_price`, `cost_price`, `is_buy_box_winner`, `is_active`, `updated_at`)
+   - `inventory` (`inventory_id` PK, `offer_id` FK, `seller_id` FK, `variant_id` FK, `stock_on_hand`, `reserved_stock`, `updated_at`)
+2. **Customers:**
+   - `customers` (`customer_id` PK, `full_name`, `email`, `phone`, `loyalty_segment`, `acquisition_channel`, `created_at`)
+   - `customer_addresses` (`address_id` PK, `customer_id` FK, `address_type`, `city`, `state`, `city_tier`, `pincode`)
+3. **Promotions & Carts:**
+   - `promotions` (`promo_id` PK, `promo_code`, `discount_type`, `discount_value`, `min_order_value`, `is_active`)
+   - `carts` (`cart_id` PK, `customer_id` FK, `cart_status` [`ACTIVE`, `CONVERTED`, `ABANDONED`], `updated_at`)
+   - `cart_items` (`cart_item_id` PK, `cart_id` FK, `offer_id` FK, `quantity`, `added_at`)
+4. **Orders & Financial Ledger:**
+   - `orders` (`order_id` PK, `customer_id` FK, `address_id` FK, `promo_id` FK, **`session_id`**, **`utm_source`**, `order_status` [`CREATED`, `CONFIRMED`, `PARTIALLY_SHIPPED`, `DELIVERED`, `CANCELLED`], `gross_amount`, `discount_amount`, `net_amount`, `shipping_city`, `shipping_state`, `created_at`, `updated_at`, **`closed_at`** NULL)
+     - `session_id` / `utm_source` link the order to its clickstream session (needed for the Gold funnel).
+     - `closed_at` is set by Worker 3 only when the whole lifecycle is finished (see 5B); it is the purger's only eligibility signal.
+   - `order_items` (`order_item_id` PK, `order_id` FK, `offer_id` FK, `seller_id` FK, `variant_id` FK, `quantity`, `unit_price`, `commission_fee`, `item_status` [`PENDING_PACK`, `PACKED`, `SHIPPED`, `DELIVERED`, `RETURN_REQUESTED`, `RETURNED`], `updated_at`)
+   - `payments` (`payment_id` PK, `order_id` FK, `payment_method` [`UPI`, `CREDIT_CARD`, `DEBIT_CARD`, `COD`, `WALLET`], `payment_status` [`INITIATED`, `SUCCESS`, `FAILED`, `REFUNDED`], `gateway_name`, `paid_at`)
+   - `seller_payouts` (`payout_id` PK, `seller_id` FK, `order_item_id` FK, `net_payout_amount`, `payout_status` [`PENDING`, `PROCESSED`, `HELD`], `settled_at`)
+5. **Logistics & Post-Sale CRM:**
+   - `shipments` (`shipment_id` PK, `order_item_id` FK, `seller_id` FK, `courier_partner`, `awb_number`, `sla_breached`, `shipped_at`, `delivered_at`)
+   - `returns_refunds` (`return_id` PK, `order_item_id` FK, `return_reason`, `refund_amount`, `refund_status`, `requested_at`)
+   - `product_reviews` (`review_id` PK, `order_item_id` FK, `customer_id` FK, `variant_id` FK, `seller_id` FK, `rating`, `review_text`, `created_at`)
+   - `support_tickets` (`ticket_id` PK, `order_item_id` FK, `customer_id` FK, `seller_id` FK, `issue_category`, `ticket_status`, `resolution_time_mins`, `created_at`)
+6. **Marketing:**
+   - `marketing_spend` (`spend_id` PK, `spend_date`, `utm_source`, `spend_amount`) — daily ad spend per channel, required for ROAS.
+
+**Not captured by CDC:** `debezium_heartbeat` (`id` PK, `ts`) — written by Debezium's heartbeat query only.
+
+---
+
+## 5. Multi-Worker Python Simulator (`simulator/`)
+
+### A. Master Seeder (`seed_master_data.py`)
+- Idempotently populates initial realistic Indian marketplace entities if tables are empty:
+  - 50 `sellers` across major Indian hubs (Ahmedabad, Bengaluru, Mumbai, Delhi, Surat, Jaipur).
+  - 15 `categories`, 200 `products`, 500 `product_variants`, 1,200 competing `seller_offers` (multiple sellers per variant), and initial `inventory`.
+  - 2,000 `customers` with `customer_addresses` and 20 `promotions`.
+  - `marketing_spend` rows for each `utm_source` (the simulator's Worker 1 appends one row per source per day).
+
+### B. Multi-Threaded Streamer (`simulator.py`)
+Runs **4 concurrent daemon threads**. **Each thread owns its own Postgres connection and uses normal transactions** — there is no global write lock; Postgres handles concurrency. Workers retry on lock timeouts and serialization errors. A shared token-bucket limiter keeps total Kafka output under `SIM_MAX_KAFKA_KB_PER_SEC`. The main thread handles shutdown and flushes the Kafka producer.
+
+1. **Worker 1 — Direct Clickstream & Funnel Producer (`ecommerce.clickstream` Kafka topic):**
+   - Simulates realistic user session state machines (`session_start` -> `search` -> `view_item` -> `add_to_cart` -> `checkout_start`).
+   - Every event carries `event_id`, `session_id`, `customer_id`, `utm_source` and `event_ts`.
+   - Sessions that reach `checkout_start` are handed to Worker 3 (in-memory queue) so the resulting order stores the same `session_id` and `utm_source`.
+   - Injects realistic data engineering edge cases: 3% late-arriving events (timestamps delayed by 15–45 mins) and 1% duplicate `event_id` messages to test Databricks Silver deduplication.
+2. **Worker 2 — Seller Portal & Buy-Box Telemetry (`ecommerce.seller_events` Kafka topic + Postgres updates):**
+   - Simulates dynamic seller price drops, inventory restocks, and flips `is_buy_box_winner` in `seller_offers` when a seller undercuts competitors (the flip is a single transaction across the competing offers).
+   - **Postgres is the source of truth:** commit the transaction first, then publish the telemetry event. The event is at-least-once and may be missing after a crash; the CDC stream is authoritative.
+3. **Worker 3 — Order-to-Payout Lifecycle Engine (Postgres CDC):**
+   - Creates multi-item orders (spanning multiple sellers in one checkout), decrements `inventory.stock_on_hand`, creates `payments`, and transitions existing orders through `CONFIRMED` -> `PACKED` -> `SHIPPED` -> `DELIVERED` / `CANCELLED` / `RETURNED` + `seller_payouts` + `product_reviews` + `support_tickets`.
+   - **Closing an order:** sets `orders.closed_at = now()` only when nothing further will happen to it: the order is `CANCELLED`, or it is `DELIVERED` and the simulated return/review window has passed, every return is resolved, every ticket is closed and every payout is `PROCESSED` or `HELD`. Worker 3 never touches an order after closing it.
+4. **Worker 4 — Physical Disk Cleanup & Lag-Safe Purger:**
+   - Runs every 5 minutes on its own autocommit connection (`VACUUM FULL` cannot run inside a transaction). Skipped entirely when `PURGE_ENABLED=false`.
+   - Slot check: `SELECT wal_status, pg_wal_lsn_diff(pg_current_wal_lsn(), confirmed_flush_lsn) FROM pg_replication_slots WHERE slot_name = 'debezium';`
+   - **Proceeds only if all hold:** exactly one row is returned, `wal_status` is not `lost` / `unreserved`, the lag is not NULL, and the lag is < 5 MB. No row, a lost slot or a NULL lag means "do not purge" and logs a warning.
+   - Deletes orders with `closed_at < now() - PURGE_MIN_AGE_MINUTES` and their child rows (`order_items`, `payments`, `shipments`, `returns_refunds`, `product_reviews`, `support_tickets`, `seller_payouts`) in one transaction.
+   - Executes `VACUUM FULL` on the purged tables to physically shrink OS disk files. Each table is locked exclusively while it is rewritten; other workers simply wait or retry.
+   - **Scope of the guarantee:** this check proves events reached Kafka, not Bronze. Kafka retention on the free tier is short, so the Bronze job (7B) must run at least daily or purged rows can be lost for good.
+
+---
+
+## 6. Apache Spark Integration & Execution Modes
+
+### A. Built-In Databricks Runtime (Cloud Execution)
+- Apache Spark (backed by Databricks Runtime & the Photon vectorized engine) is natively integrated inside Databricks Free Edition—no external Spark cluster installation or Delta Lake JAR setup is required when running inside Databricks notebooks or workflows.
+- All Spark Structured Streaming jobs MUST use **`.trigger(availableNow=True)`** (micro-batch drain mode) to stay within Databricks Free Edition daily serverless compute quotas.
+- Kafka authentication inside Spark MUST use Databricks' shaded Kafka client class: `kafkashaded.org.apache.kafka.common.security.scram.ScramLoginModule`.
+- Kafka TLS inside Spark: `kafka.ssl.truststore.type=PEM` and `kafka.ssl.truststore.certificates=<CA PEM text>`. The PEM text and the SASL password come from a Databricks secret scope (`ecom`) in the workspace, or from `.env` when running locally.
+- **Catalog:** every script resolves the catalog from `DATABRICKS_CATALOG` (default `workspace`). Python scripts read the env var; SQL scripts start with a single `USE CATALOG workspace;` line and use two-part names. Below, `{catalog}` stands for that value.
+- Schedule `02` and `03` as one Databricks Job that runs **at least once a day**.
+
+### B. Local VS Code Integration (`Databricks Connect`)
+- Provide `databricks/requirements-spark.txt` containing `databricks-connect>=15.4.0` and `python-dotenv` so developers can write and execute PySpark code locally in VS Code while delegating compute to Databricks Serverless.
+- Every Python script in `databricks/` must include a dual-mode SparkSession initializer:
+  ```python
+  import os
+  from dotenv import load_dotenv
+
+  load_dotenv()
+  try:
+      spark  # Already initialized inside Databricks Workspace
+  except NameError:
+      from databricks.connect import DatabricksSession
+      spark = DatabricksSession.builder.serverless(True).getOrCreate()
+  ```
+- `foreachBatch` functions run on the server under Databricks Connect: they must use `batch_df.sparkSession` (never the outer `spark`) and must not depend on local-only modules or files.
+
+---
+
+## 7. Databricks Delta Lake Medallion Pipelines (`databricks/`)
+
+### 0. Connectivity Gate (`00_kafka_smoke_test.py`)
+- A batch `spark.read.format("kafka")` of a few records from `ecommerce.clickstream`. **Run this before building anything else in this section.** If it times out, Free Edition is blocking the Aiven endpoint; switch Bronze to the fallback in Section 8.
+
+### A. Unity Catalog & Storage Setup (`01_setup_unity_catalog.sql`)
+- Creates `{catalog}.bronze`, `{catalog}.silver`, and `{catalog}.gold` schemas plus `/Volumes/{catalog}/bronze/checkpoints` for streaming state.
+- Defines Delta tables with **Liquid Clustering (`CLUSTER BY`)** on high-cardinality filter keys (`seller_id`, `order_date`, `customer_id`). `order_date` is a derived column (`CAST(created_at AS DATE)`), not a source column.
+
+### B. Bronze Layer (`02_bronze_kafka_ingestion.py`)
+- **Stream 1 (Direct Events):** Reads `ecommerce.clickstream` and `ecommerce.seller_events` from Aiven Kafka and appends raw JSON payloads + Kafka metadata (`topic`, `partition`, `offset`, `timestamp`) into `{catalog}.bronze.clickstream_raw` and `{catalog}.bronze.seller_events_raw`.
+- **Stream 2 (Unified Debezium CDC):** Subscribes to the single topic `ecom_cdc.all` and appends raw key/value + Kafka metadata into `{catalog}.bronze.cdc_postgres_raw`.
+
+### C. Silver Layer (`03_silver_cdc_and_streams.py`)
+- **Clickstream Deduplication:** Parses JSON payloads, applies a **1-hour watermark on `event_ts`** (must exceed the 45-minute maximum lateness, or the late events are dropped), and removes duplicate `event_id` records with `dropDuplicatesWithinWatermark` before writing to `{catalog}.silver.clickstream_events`.
+- **CDC State Reconstruction (`MERGE INTO`):** Uses `foreachBatch` to parse Debezium `after`, `op`, `source.table` and `source.lsn`, then for each of the **20** tables:
+  1. Filters the batch to that table and to `op IN ('c', 'u', 'r')`.
+  2. Deduplicates by primary key, keeping the row with the highest `source.lsn` (tie-break: Kafka `offset`). `ts_ms` is **not** used for ordering because all changes in one transaction share it.
+  3. Casts types: decimal strings to `DECIMAL(18,2)`, ISO-8601 strings to `TIMESTAMP`.
+  4. Executes Delta `MERGE INTO {catalog}.silver.<table>` storing `_lsn`, with `WHEN MATCHED AND s._lsn > t._lsn THEN UPDATE` and `WHEN NOT MATCHED THEN INSERT`, so replays and out-of-order batches never overwrite newer state.
+
+### D. Gold Layer Dimensional Star Schema (`04_gold_star_schema_analytics.sql`)
+- **Dimensions:** `{catalog}.gold.dim_sellers`, `{catalog}.gold.dim_customers`, `{catalog}.gold.dim_products_variants`. These reflect current state only (Silver keeps the latest row per key; no SCD2 history).
+- **Facts:** `{catalog}.gold.fact_order_items` (line-item GMV, discount amount, platform commission fee, net seller payout, and shipment SLA breach flag).
+  - Order-level `discount_amount` is allocated to line items pro rata: `discount * (quantity * unit_price) / gross_amount`.
+- **Business Scorecards & Funnel Views:**
+  - `{catalog}.gold.agg_seller_scorecard` (cancellation rate, SLA breach %, return rate, average review rating, total net payout).
+  - `{catalog}.gold.agg_funnel_conversion` (session-to-order conversion by `utm_source`, joining `silver.clickstream_events` to `silver.orders` on `session_id`; ROAS = attributed `net_amount` / `marketing_spend.spend_amount` per `utm_source` and day).
+
+---
+
+## 8. Fallback if Databricks Cannot Reach Kafka
+Only build this if `00_kafka_smoke_test.py` fails.
+- Add `bridge/kafka_to_volume.py`: a local Python consumer (consumer group with committed offsets) that reads the three data topics, writes newline-delimited JSON batches (value + topic/partition/offset/timestamp), and uploads them to `/Volumes/{catalog}/bronze/landing/<topic>/` with the Databricks SDK Files API. Offsets are committed only after a successful upload.
+- `02_bronze_kafka_ingestion.py` then uses Auto Loader (`cloudFiles`, `availableNow=True`) on the landing folders instead of the Kafka source. Bronze table shapes, Silver and Gold are unchanged.
+- In this mode the bridge must run at least daily, for the same retention reason as the Bronze job.
+
+---
+
+## 9. Execution Order & Verification Checklist for Claude Code
+0. **Gate checks (before any pipeline code):** create the Aiven service, download `ca.pem`, run `create_topics.py`, produce a few test messages, and run `00_kafka_smoke_test.py`. Confirm the current Aiven free-tier throughput and retention figures in the Aiven console. Decide Kafka source vs. Section 8 fallback.
+1. **Infrastructure & Database:** Generate `.env.example`, `.gitignore`, `docker-compose.yml`, `postgres/schema.sql`, and `debezium/application.properties`.
+2. **Data Simulation Engine:** Generate `simulator/requirements.txt`, `simulator/config.py`, `simulator/create_topics.py`, `simulator/seed_master_data.py`, and `simulator/simulator.py`.
+3. **Spark & Databricks Medallion:** Generate `databricks/requirements-spark.txt` and all Medallion scripts (`00` through `04`) with dual-mode `DatabricksSession` support.
+4. **Documentation & Runbook:** Generate `README.md` with step-by-step terminal commands to start Docker, check Debezium Server health and the replication slot, launch the simulator, verify replication lag / disk reclamation in Postgres, and execute the Spark Medallion jobs both in Databricks UI and locally via VS Code. Include the volume reset rule (3B) and the "run Bronze at least daily" rule (5B).
+5. **End-to-end verification:**
+   - Row-count reconciliation: orders ever created in Postgres (max `order_id`) equals `COUNT(*)` in `{catalog}.silver.orders` after a full drain, even after purges.
+   - Duplicate `event_id` count in `silver.clickstream_events` is zero and late events are present.
+   - Stopping Debezium makes the purger skip (lag grows); restarting it lets the purger resume.
+   - Table file sizes in Postgres shrink after a purge cycle (`pg_total_relation_size`).
