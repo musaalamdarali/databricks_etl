@@ -1,0 +1,3 @@
+# Use Python 3.12. Tested with databricks-connect 19.4.0 against Free Edition serverless (Spark 4.2).
+databricks-connect>=15.4.0
+python-dotenv>=1.0.1

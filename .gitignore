@@ -1,0 +1,13 @@
+# Secrets - never commit
+.env
+certs/
+
+# Python
+__pycache__/
+*.pyc
+.venv*/
+venv/
+
+# Databricks / IDE
+.databricks/
+.vscode/

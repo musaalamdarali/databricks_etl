@@ -197,7 +197,7 @@ Runs **4 concurrent daemon threads**. **Each thread owns its own Postgres connec
    - Simulates realistic user session state machines (`session_start` -> `search` -> `view_item` -> `add_to_cart` -> `checkout_start`).
    - Every event carries `event_id`, `session_id`, `customer_id`, `utm_source` and `event_ts`.
    - Sessions that reach `checkout_start` are handed to Worker 3 (in-memory queue) so the resulting order stores the same `session_id` and `utm_source`.
-   - Injects realistic data engineering edge cases: 3% late-arriving events (timestamps delayed by 15–45 mins) and 1% duplicate `event_id` messages to test Databricks Silver deduplication.
+   - Injects realistic data engineering edge cases: 3% late-arriving events (timestamps delayed by 15–45 mins), 0.3% very late events (2–6 hours, like a phone that was offline; rate set by `SIM_VERY_LATE_EVENT_RATE`) and 1% duplicate `event_id` messages to test Databricks Silver deduplication.
 2. **Worker 2 — Seller Portal & Buy-Box Telemetry (`ecommerce.seller_events` Kafka topic + Postgres updates):**
    - Simulates dynamic seller price drops, inventory restocks, and flips `is_buy_box_winner` in `seller_offers` when a seller undercuts competitors (the flip is a single transaction across the competing offers).
    - **Postgres is the source of truth:** commit the transaction first, then publish the telemetry event. The event is at-least-once and may be missing after a crash; the CDC stream is authoritative.
@@ -209,6 +209,8 @@ Runs **4 concurrent daemon threads**. **Each thread owns its own Postgres connec
    - Slot check: `SELECT wal_status, pg_wal_lsn_diff(pg_current_wal_lsn(), confirmed_flush_lsn) FROM pg_replication_slots WHERE slot_name = 'debezium';`
    - **Proceeds only if all hold:** exactly one row is returned, `wal_status` is not `lost` / `unreserved`, the lag is not NULL, and the lag is < 5 MB. No row, a lost slot or a NULL lag means "do not purge" and logs a warning.
    - Deletes orders with `closed_at < now() - PURGE_MIN_AGE_MINUTES` and their child rows (`order_items`, `payments`, `shipments`, `returns_refunds`, `product_reviews`, `support_tickets`, `seller_payouts`) in one transaction.
+   - Also deletes finished carts (`CONVERTED` / `ABANDONED`) and their `cart_items` of the same age, since they are never touched again and would otherwise grow without limit.
+   - `PURGE_REQUIRE_SLOT=false` skips the slot check for local testing without Debezium only.
    - Executes `VACUUM FULL` on the purged tables to physically shrink OS disk files. Each table is locked exclusively while it is rewritten; other workers simply wait or retry.
    - **Scope of the guarantee:** this check proves events reached Kafka, not Bronze. Kafka retention on the free tier is short, so the Bronze job (7B) must run at least daily or purged rows can be lost for good.
 
@@ -218,7 +220,7 @@ Runs **4 concurrent daemon threads**. **Each thread owns its own Postgres connec
 
 ### A. Built-In Databricks Runtime (Cloud Execution)
 - Apache Spark (backed by Databricks Runtime & the Photon vectorized engine) is natively integrated inside Databricks Free Edition—no external Spark cluster installation or Delta Lake JAR setup is required when running inside Databricks notebooks or workflows.
-- All Spark Structured Streaming jobs MUST use **`.trigger(availableNow=True)`** (micro-batch drain mode) to stay within Databricks Free Edition daily serverless compute quotas.
+- The Spark Structured Streaming jobs (Bronze) MUST use **`.trigger(availableNow=True)`** (micro-batch drain mode) to stay within Databricks Free Edition daily serverless compute quotas.
 - Kafka authentication inside Spark MUST use Databricks' shaded Kafka client class: `kafkashaded.org.apache.kafka.common.security.scram.ScramLoginModule`.
 - Kafka TLS inside Spark: `kafka.ssl.truststore.type=PEM` and `kafka.ssl.truststore.certificates=<CA PEM text>`. The PEM text and the SASL password come from a Databricks secret scope (`ecom`) in the workspace, or from `.env` when running locally.
 - **Catalog:** every script resolves the catalog from `DATABRICKS_CATALOG` (default `workspace`). Python scripts read the env var; SQL scripts start with a single `USE CATALOG workspace;` line and use two-part names. Below, `{catalog}` stands for that value.
@@ -238,7 +240,8 @@ Runs **4 concurrent daemon threads**. **Each thread owns its own Postgres connec
       from databricks.connect import DatabricksSession
       spark = DatabricksSession.builder.serverless(True).getOrCreate()
   ```
-- `foreachBatch` functions run on the server under Databricks Connect: they must use `batch_df.sparkSession` (never the outer `spark`) and must not depend on local-only modules or files.
+- Avoid custom Python that runs on the server (`foreachBatch`, Python UDFs): its sandbox failed to start on Free Edition. Use Spark SQL / DataFrame operations only.
+- Local Spark work uses a separate Python 3.12 virtual environment (`.venv-spark`) with `databricks-connect` 19.x; shared settings live in `databricks/common.py`, and `databricks/run_sql.py` runs the `.sql` files locally.
 
 ---
 
@@ -256,20 +259,31 @@ Runs **4 concurrent daemon threads**. **Each thread owns its own Postgres connec
 - **Stream 2 (Unified Debezium CDC):** Subscribes to the single topic `ecom_cdc.all` and appends raw key/value + Kafka metadata into `{catalog}.bronze.cdc_postgres_raw`.
 
 ### C. Silver Layer (`03_silver_cdc_and_streams.py`)
-- **Clickstream Deduplication:** Parses JSON payloads, applies a **1-hour watermark on `event_ts`** (must exceed the 45-minute maximum lateness, or the late events are dropped), and removes duplicate `event_id` records with `dropDuplicatesWithinWatermark` before writing to `{catalog}.silver.clickstream_events`.
-- **CDC State Reconstruction (`MERGE INTO`):** Uses `foreachBatch` to parse Debezium `after`, `op`, `source.table` and `source.lsn`, then for each of the **20** tables:
-  1. Filters the batch to that table and to `op IN ('c', 'u', 'r')`.
-  2. Deduplicates by primary key, keeping the row with the highest `source.lsn` (tie-break: Kafka `offset`). `ts_ms` is **not** used for ordering because all changes in one transaction share it.
-  3. Casts types: decimal strings to `DECIMAL(18,2)`, ISO-8601 strings to `TIMESTAMP`.
-  4. Executes Delta `MERGE INTO {catalog}.silver.<table>` storing `_lsn`, with `WHEN MATCHED AND s._lsn > t._lsn THEN UPDATE` and `WHEN NOT MATCHED THEN INSERT`, so replays and out-of-order batches never overwrite newer state.
+- **Clickstream Deduplication:** an incremental batch job in plain Spark SQL. It takes the Bronze rows not processed before (`silver._clickstream_checkpoint`, last offset per Kafka partition, read from one pinned Bronze table version), parses the JSON, keeps one copy per `event_id`, and runs `MERGE INTO {catalog}.silver.clickstream_events ... ON event_id WHEN NOT MATCHED THEN INSERT`. *Reason for a MERGE instead of a watermarked stream: a watermark removes duplicates only within its time limit and silently drops events that are later than it; the MERGE has no time limit, so one mechanism covers both.*
+- **Late-arriving data:**
+  - *Clickstream:* a late event is new to Silver whenever it arrives, so the MERGE inserts it however late it is.
+  - *Effect on Gold:* a late event gets a fresh `_loaded_at`, so the next Gold run recalculates its session and the funnel day it belongs to, including a past day.
+  - *Database changes out of order:* handled by the LSN comparison in the CDC merge. An order line that arrives before its order is added to `fact_order_items` in the run where the order arrives.
+- **CDC State Reconstruction (`MERGE INTO`):** an incremental batch job in plain Spark SQL (no `foreachBatch`). *Reason: `foreachBatch` runs custom Python in a server-side sandbox, and that sandbox failed to start on Free Edition through Databricks Connect (`ISOLATION_STARTUP_FAILURE`), tested 2026-12-02.*
+  1. Stages the Bronze rows not yet applied, tracked per Kafka partition in `{catalog}.silver._cdc_checkpoint`, into `{catalog}.silver._cdc_batch`, extracting `after`, `op`, `source.table`, `source.lsn` and `ts_ms`.
+  2. For each of the **20** tables: filters to `op IN ('c', 'u', 'r')`, keeps the row with the highest `source.lsn` per primary key (tie-break: Kafka `offset`; `ts_ms` is **not** used because all changes in one transaction share it), and casts types (decimal strings to `DECIMAL`, ISO-8601 strings to `TIMESTAMP`, epoch-day integers to `DATE`).
+  3. Executes Delta `MERGE INTO {catalog}.silver.<table>` storing `_lsn`, with `WHEN MATCHED AND s._lsn > t._lsn THEN UPDATE` and `WHEN NOT MATCHED THEN INSERT`, so replays never overwrite newer state.
+  4. Advances the checkpoint to exactly what was staged.
 
 ### D. Gold Layer Dimensional Star Schema (`04_gold_star_schema_analytics.sql`)
 - **Dimensions:** `{catalog}.gold.dim_sellers`, `{catalog}.gold.dim_customers`, `{catalog}.gold.dim_products_variants`. These reflect current state only (Silver keeps the latest row per key; no SCD2 history).
-- **Facts:** `{catalog}.gold.fact_order_items` (line-item GMV, discount amount, platform commission fee, net seller payout, and shipment SLA breach flag).
+- **Facts:** `{catalog}.gold.fact_sessions` (one row per clickstream session: funnel steps reached, orders and revenue) and `{catalog}.gold.fact_order_items` (line-item GMV, discount amount, platform commission fee, net seller payout, and shipment SLA breach flag).
   - Order-level `discount_amount` is allocated to line items pro rata: `discount * (quantity * unit_price) / gross_amount`.
 - **Business Scorecards & Funnel Views:**
   - `{catalog}.gold.agg_seller_scorecard` (cancellation rate, SLA breach %, return rate, average review rating, total net payout).
-  - `{catalog}.gold.agg_funnel_conversion` (session-to-order conversion by `utm_source`, joining `silver.clickstream_events` to `silver.orders` on `session_id`; ROAS = attributed `net_amount` / `marketing_spend.spend_amount` per `utm_source` and day).
+  - `{catalog}.gold.agg_funnel_conversion` (session-to-order conversion by `utm_source`, calculated from `gold.fact_sessions`, which joins `silver.clickstream_events` to `silver.orders` on `session_id`; ROAS = attributed `net_amount` / `marketing_spend.spend_amount` per `utm_source` and day).
+- **Incremental refresh (no full rebuilds):**
+  1. The logic of every Gold table lives in a view (`gold.v_<table>`).
+  2. Each run takes a time window: Silver rows loaded after the value saved in `gold._watermark`, up to the newest row visible at the start of the run. Silver CDC tables carry `_merged_at`; `silver.clickstream_events` carries `_loaded_at`.
+  3. `gold._changed_*` tables list the keys touched in that window (for example an order line changes when the line, its order, payment, shipment, payout or return changes).
+  4. Each table is `MERGE`d from its view filtered to those keys. Aggregates are recalculated only for the affected sellers and days.
+  5. The watermark is saved last, so a failed run is repeated in full by the next one; every `MERGE` is safe to repeat.
+  - Steps 03 and 04 must not run at the same time. `TRUNCATE TABLE gold._watermark` forces a full refresh.
 
 ---
 

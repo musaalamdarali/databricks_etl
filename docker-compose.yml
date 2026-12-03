@@ -1,0 +1,59 @@
+# Local Postgres 16 (logical WAL) + Debezium Server 2.7 (Postgres -> Aiven Kafka).
+# Reset rule: always remove BOTH volumes together (`docker compose down -v`).
+# Removing only one leaves Debezium's stored offset and the replication slot out of sync.
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: ecom-postgres
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-ecommerce}
+      POSTGRES_USER: ${POSTGRES_USER:-ecom_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-ecom_password}
+    command:
+      - postgres
+      - -c
+      - wal_level=logical
+      - -c
+      - max_slot_wal_keep_size=512MB
+      - -c
+      - autovacuum_naptime=10s
+      - -c
+      - autovacuum_vacuum_scale_factor=0.05
+    ports:
+      - "${POSTGRES_PORT:-5433}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./postgres/schema.sql:/docker-entrypoint-initdb.d/schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-ecom_user} -d ${POSTGRES_DB:-ecommerce}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  debezium:
+    image: quay.io/debezium/server:2.7
+    container_name: ecom-debezium
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-ecommerce}
+      POSTGRES_USER: ${POSTGRES_USER:-ecom_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-ecom_password}
+      AIVEN_BOOTSTRAP_SERVERS: ${AIVEN_BOOTSTRAP_SERVERS}
+      AIVEN_SASL_USERNAME: ${AIVEN_SASL_USERNAME}
+      AIVEN_SASL_PASSWORD: ${AIVEN_SASL_PASSWORD}
+      AIVEN_SECURITY_PROTOCOL: ${AIVEN_SECURITY_PROTOCOL:-SASL_SSL}
+      AIVEN_SASL_MECHANISM: ${AIVEN_SASL_MECHANISM:-SCRAM-SHA-256}
+    ports:
+      - "8080:8080"   # health: http://localhost:8080/q/health
+    volumes:
+      - ./debezium/application.properties:/debezium/conf/application.properties:ro
+      - ./certs:/certs:ro
+      - dbz_data:/debezium/data
+    restart: unless-stopped
+
+volumes:
+  pgdata:
+  dbz_data:
