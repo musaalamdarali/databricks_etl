@@ -223,6 +223,37 @@ def guarded(name, fn, *args):
 # ---------------------------------------------------------------------------
 # Worker 1: clickstream and funnel
 # ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# Deliberately bad data: each defect breaks one data quality rule (rule id in databricks/05_dq_rules.sql)
+# ---------------------------------------------------------------------------
+CLICK_DEFECTS = ["CE01", "CE02", "CE03", "CE04", "CE05", "CE06"]
+ORDER_DEFECTS = ["OR01", "OR02", "OR03", "OR04", "OR05"]
+ITEM_DEFECTS = ["OI01", "OI02", "OI03", "OI04"]
+
+
+def pick_defect(defects):
+    """One rule to break, for BAD_DATA_RATE of the records; otherwise None."""
+    return random.choice(defects) if random.random() < config.BAD_DATA_RATE else None
+
+
+def corrupt_click(event, defect):
+    if defect == "CE06" and event.get("price") is None:
+        defect = "CE03"                              # only item events carry a price
+    if defect == "CE01":
+        event["event_id"] = None
+    elif defect == "CE02":
+        event["event_ts"] = "not-a-timestamp"
+    elif defect == "CE03":
+        event["event_type"] = "page_ping"            # not one of the five known types
+    elif defect == "CE04":
+        event["session_id"] = None
+    elif defect == "CE05":                           # device clock set ahead
+        event["event_ts"] = (datetime.now(timezone.utc) + timedelta(hours=random.uniform(1, 3))).isoformat()
+    elif defect == "CE06":
+        event["price"] = -event["price"]
+    bump(f"bad_click:{defect}")
+
+
 def emit_click(sink, session, event_type, **extra):
     event_ts = datetime.now(timezone.utc)
     roll = random.random()
@@ -243,6 +274,9 @@ def emit_click(sink, session, event_type, **extra):
         "event_ts": event_ts.isoformat(),
         **extra,
     }
+    defect = pick_defect(CLICK_DEFECTS)
+    if defect:
+        corrupt_click(event, defect)
     sink.send(config.TOPIC_CLICKSTREAM, session["session_id"], event)
     if random.random() < config.DUPLICATE_EVENT_RATE:
         sink.send(config.TOPIC_CLICKSTREAM, session["session_id"], event)
@@ -458,15 +492,60 @@ def create_order(cur, catalog, item):
             discount = money(min(discount, gross * Decimal("0.30")))
     address_id, city, state, _tier = random.choice(catalog.customers[customer_id])
 
+    # A defective order or item is written wrong and corrected straight after, in the same
+    # transaction: CDC carries both versions (bad, then good) and Postgres ends up correct.
+    good = {"customer_id": customer_id, "order_status": "CREATED", "gross_amount": money(gross),
+            "discount_amount": discount, "net_amount": money(gross - discount), "closed_at": None}
+    written = dict(good)
+    defect = pick_defect(ORDER_DEFECTS)
+    if defect == "OR01":
+        written["customer_id"] = None
+    elif defect == "OR02":
+        written["order_status"] = "UNKNOWN"
+    elif defect == "OR03":
+        written["gross_amount"] = -good["gross_amount"]
+        written["net_amount"] = written["gross_amount"] - discount
+    elif defect == "OR04":
+        written["net_amount"] = good["net_amount"] + Decimal("10.00")
+    elif defect == "OR05":
+        written["closed_at"] = datetime.now(timezone.utc) - timedelta(hours=1)
     cur.execute("""INSERT INTO orders (customer_id, address_id, promo_id, session_id, utm_source, order_status,
-                                       gross_amount, discount_amount, net_amount, shipping_city, shipping_state)
-                   VALUES (%s, %s, %s, %s, %s, 'CREATED', %s, %s, %s, %s, %s) RETURNING order_id""",
-                (customer_id, address_id, promo_id, item["session_id"], item["utm_source"],
-                 money(gross), discount, money(gross - discount), city, state))
+                                       gross_amount, discount_amount, net_amount, shipping_city, shipping_state,
+                                       closed_at, gift_wrap)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING order_id""",
+                (written["customer_id"], address_id, promo_id, item["session_id"], item["utm_source"],
+                 written["order_status"], written["gross_amount"], discount, written["net_amount"], city, state,
+                 written["closed_at"], random.random() < config.GIFT_WRAP_RATE))
     order_id = cur.fetchone()[0]
-    execute_values(cur, """INSERT INTO order_items (order_id, offer_id, seller_id, variant_id, quantity, unit_price,
-                                                    commission_fee, item_status) VALUES %s""",
-                   [(order_id, *line, "PENDING_PACK") for line in lines])
+    if defect:
+        cur.execute("""UPDATE orders SET customer_id = %s, order_status = %s, gross_amount = %s, net_amount = %s,
+                              closed_at = %s WHERE order_id = %s""",
+                    (good["customer_id"], good["order_status"], good["gross_amount"], good["net_amount"],
+                     good["closed_at"], order_id))
+        bump(f"bad_order:{defect}")
+
+    rows, fixes = [], {}
+    for position, (offer_id, seller_id, variant_id, quantity, price, commission) in enumerate(lines):
+        row = [order_id, offer_id, seller_id, variant_id, quantity, price, commission, "PENDING_PACK"]
+        defect = pick_defect(ITEM_DEFECTS)
+        if defect == "OI01":
+            row[0] = None
+        elif defect == "OI02":
+            row[4] = 0
+        elif defect == "OI03":
+            row[5] = -price
+        elif defect == "OI04":
+            row[6] = price * quantity + commission       # fee larger than the line is worth
+        if defect:
+            fixes[position] = (order_id, quantity, price, commission)
+            bump(f"bad_order_item:{defect}")
+        rows.append(tuple(row))
+    item_ids = execute_values(cur, """INSERT INTO order_items (order_id, offer_id, seller_id, variant_id, quantity,
+                                                               unit_price, commission_fee, item_status)
+                                      VALUES %s RETURNING order_item_id""", rows, fetch=True)
+    for position, values in fixes.items():
+        cur.execute("""UPDATE order_items SET order_id = %s, quantity = %s, unit_price = %s, commission_fee = %s
+                       WHERE order_item_id = %s""", (*values, item_ids[position][0]))
     for offer_id, _, _, quantity, _, _ in lines:
         cur.execute("UPDATE inventory SET stock_on_hand = stock_on_hand - %s, updated_at = now() WHERE offer_id = %s",
                     (quantity, offer_id))
@@ -650,10 +729,44 @@ def advance_orders(cur):
     return len(orders)
 
 
+def address_event(cur, catalog):
+    """A customer edits their address book. Returns the outcome label, or None if nothing was done."""
+    action = weighted_choice(config.ADDRESS_ACTIONS)
+    customer_id = random.choice(catalog.customer_ids)
+    addresses = catalog.customers[customer_id]
+    city, state, tier, _ = random.choices(config.CITIES, weights=[c[3] for c in config.CITIES], k=1)[0]
+    pincode = str(random.randint(110001, 855999))
+    if action == "address_moved":
+        address_id = random.choice(addresses)[0]
+        cur.execute("UPDATE customer_addresses SET city = %s, state = %s, city_tier = %s, pincode = %s WHERE address_id = %s",
+                    (city, state, tier, pincode, address_id))
+        catalog.customers[customer_id] = [(address_id, city, state, tier) if a[0] == address_id else a for a in addresses]
+    elif action == "address_added":
+        if len(addresses) >= 3:
+            return None
+        cur.execute("""INSERT INTO customer_addresses (customer_id, address_type, city, state, city_tier, pincode)
+                       VALUES (%s, 'OTHER', %s, %s, %s, %s) RETURNING address_id""", (customer_id, city, state, tier, pincode))
+        catalog.customers[customer_id] = addresses + [(cur.fetchone()[0], city, state, tier)]
+    else:
+        if len(addresses) < 2:
+            return None                              # every customer keeps at least one address
+        address_id = addresses[-1][0]
+        cur.execute("""DELETE FROM customer_addresses a WHERE a.address_id = %s
+                       AND NOT EXISTS (SELECT 1 FROM orders o WHERE o.address_id = a.address_id)""", (address_id,))
+        if cur.rowcount == 0:
+            return None                              # an order still ships to it
+        catalog.customers[customer_id] = addresses[:-1]
+    return action
+
+
 def worker_orders(catalog, cart_queue):
     conn = config.pg_connect("sim_orders", lock_timeout_ms=15000)
     try:
         while not STOP.is_set():
+            if random.random() < config.ADDRESS_EVENT_RATE:
+                outcome = run_txn(conn, address_event, catalog)
+                if outcome:
+                    bump(outcome)
             for _ in range(10):                      # drain a few waiting carts per tick
                 try:
                     item = cart_queue.get_nowait()

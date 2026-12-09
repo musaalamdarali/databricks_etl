@@ -2,22 +2,12 @@
 
 Usage:  python databricks/run_sql.py databricks/01_setup_unity_catalog.sql
 """
+import os
 import sys
 import time
 
-try:
-    from dotenv import find_dotenv, load_dotenv
-
-    load_dotenv(find_dotenv(usecwd=True))
-except ImportError:
-    pass
-
-try:
-    spark  # Already initialized inside Databricks Workspace
-except NameError:
-    from databricks.connect import DatabricksSession
-
-    spark = DatabricksSession.builder.serverless(True).getOrCreate()
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)) if "__file__" in globals() else os.getcwd())
+from common import get_spark  # noqa: E402
 
 
 def statements(sql_text):
@@ -29,6 +19,7 @@ def statements(sql_text):
 def main(path):
     with open(path, encoding="utf-8") as handle:
         todo = statements(handle.read())
+    spark = get_spark()
     for number, statement in enumerate(todo, start=1):
         statement = statement.rstrip(";")
         first_line = statement.splitlines()[0][:90]

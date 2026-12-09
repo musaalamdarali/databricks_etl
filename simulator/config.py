@@ -163,6 +163,9 @@ LATE_EVENT_MINUTES = (15, 45)
 VERY_LATE_EVENT_RATE = float(os.getenv("SIM_VERY_LATE_EVENT_RATE", "0.003"))   # phone was offline for hours
 VERY_LATE_EVENT_MINUTES = (120, 360)
 DUPLICATE_EVENT_RATE = 0.01        # same event_id sent twice
+# Share of click events, new orders and new order items written with one deliberate defect, so the
+# data quality rules in Databricks (databricks/05_dq_rules.sql) have something to catch. 0 = clean data.
+BAD_DATA_RATE = float(os.getenv("SIM_BAD_DATA_RATE", "0.05"))
 PRODUCT_POPULARITY_SKEW = 0.9      # Zipf exponent: higher = sales concentrated in fewer products
 BUY_BOX_CLICK_SHARE = 0.75         # shoppers mostly see the buy-box winner's offer
 
@@ -192,6 +195,12 @@ ORDER_TICK_SECONDS = 0.5
 ORDER_STAGE_DELAY_SECONDS = 20     # an order rests at least this long between lifecycle steps
 ORDERS_ADVANCED_PER_TICK = 25
 PROMO_USE_RATE = 0.30
+GIFT_WRAP_RATE = 0.10              # orders.gift_wrap: a column added after go-live (schema evolution example)
+# Customers editing their address book: chance per order tick, then which action.
+# A move changes the city of an address (a new version in the Silver history tables);
+# a delete removes a spare address that no order uses (a real delete, soft-deleted in Silver).
+ADDRESS_EVENT_RATE = 0.03
+ADDRESS_ACTIONS = {"address_moved": 0.5, "address_added": 0.3, "address_deleted": 0.2}
 PAYMENT_FAILURE_RATE = 0.08        # prepaid methods only
 CANCEL_RATE = {"COD": 0.08, "PREPAID": 0.03}
 PACK_PROB = 0.70                   # per item, per tick

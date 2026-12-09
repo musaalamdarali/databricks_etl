@@ -11,3 +11,4 @@ venv/
 # Databricks / IDE
 .databricks/
 .vscode/
+.pytest_cache/

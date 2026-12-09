@@ -124,12 +124,12 @@ CREATE INDEX idx_cart_items_cart ON cart_items (cart_id);
 -- =====================================================================
 CREATE TABLE orders (
     order_id         BIGSERIAL PRIMARY KEY,
-    customer_id      BIGINT        NOT NULL REFERENCES customers (customer_id),
+    customer_id      BIGINT        REFERENCES customers (customer_id),   -- nullable on purpose, see note below
     address_id       BIGINT        NOT NULL REFERENCES customer_addresses (address_id),
     promo_id         BIGINT        REFERENCES promotions (promo_id),
     session_id       TEXT,                               -- links the order to its clickstream session
     utm_source       TEXT,
-    order_status     TEXT          NOT NULL CHECK (order_status IN ('CREATED', 'CONFIRMED', 'PARTIALLY_SHIPPED', 'DELIVERED', 'CANCELLED')),
+    order_status     TEXT          NOT NULL,             -- CREATED, CONFIRMED, PARTIALLY_SHIPPED, DELIVERED, CANCELLED
     gross_amount     NUMERIC(18,2) NOT NULL,
     discount_amount  NUMERIC(18,2) NOT NULL DEFAULT 0,
     net_amount       NUMERIC(18,2) NOT NULL,
@@ -137,18 +137,22 @@ CREATE TABLE orders (
     shipping_state   TEXT          NOT NULL,
     created_at       TIMESTAMPTZ   NOT NULL DEFAULT now(),
     updated_at       TIMESTAMPTZ   NOT NULL DEFAULT now(),
-    closed_at        TIMESTAMPTZ                         -- set once the whole lifecycle is finished; purge signal
+    closed_at        TIMESTAMPTZ,                        -- set once the whole lifecycle is finished; purge signal
+    gift_wrap        BOOLEAN       NOT NULL DEFAULT FALSE -- added after go-live; Silver picks it up by schema evolution
 );
+-- orders.customer_id, orders.order_status, order_items.order_id and order_items.quantity are not
+-- enforced here on purpose: the simulator writes a small share of bad rows (SIM_BAD_DATA_RATE) and
+-- corrects them at once, so the data quality rules in Databricks have real failures to catch.
 CREATE INDEX idx_orders_open   ON orders (updated_at) WHERE closed_at IS NULL;
 CREATE INDEX idx_orders_closed ON orders (closed_at)  WHERE closed_at IS NOT NULL;
 
 CREATE TABLE order_items (
     order_item_id   BIGSERIAL PRIMARY KEY,
-    order_id        BIGINT        NOT NULL REFERENCES orders (order_id),
+    order_id        BIGINT        REFERENCES orders (order_id),
     offer_id        BIGINT        NOT NULL REFERENCES seller_offers (offer_id),
     seller_id       BIGINT        NOT NULL REFERENCES sellers (seller_id),
     variant_id      BIGINT        NOT NULL REFERENCES product_variants (variant_id),
-    quantity        INTEGER       NOT NULL CHECK (quantity > 0),
+    quantity        INTEGER       NOT NULL,
     unit_price      NUMERIC(18,2) NOT NULL,
     commission_fee  NUMERIC(18,2) NOT NULL,
     item_status     TEXT          NOT NULL CHECK (item_status IN ('PENDING_PACK', 'PACKED', 'SHIPPED', 'DELIVERED', 'RETURN_REQUESTED', 'RETURNED')),

@@ -41,8 +41,8 @@ CREATE TABLE IF NOT EXISTS silver.clickstream_events (
   _loaded_at TIMESTAMP
 ) CLUSTER BY (event_date, session_id);
 
--- Progress marker for the clickstream merge: last Bronze offset applied to Silver, per Kafka partition.
-CREATE TABLE IF NOT EXISTS silver._clickstream_checkpoint (partition INT, last_offset BIGINT);
+-- Progress marker for Silver: the last Bronze table version applied, per source ('clickstream', 'cdc').
+CREATE TABLE IF NOT EXISTS silver._cdf_progress (source STRING, last_version BIGINT);
 
 -- =====================================================================
 -- Silver: current state of the 20 Postgres tables, rebuilt from CDC.
@@ -53,53 +53,62 @@ CREATE TABLE IF NOT EXISTS silver.sellers (
   seller_id BIGINT, business_name STRING, gstin STRING, seller_tier STRING, commission_rate DECIMAL(5,2),
   warehouse_city STRING, warehouse_state STRING, rating DECIMAL(3,2), account_status STRING,
   onboarded_at TIMESTAMP, updated_at TIMESTAMP,
-  _lsn BIGINT, _op STRING, _source_ts TIMESTAMP, _merged_at TIMESTAMP
+  _lsn BIGINT, _op STRING, _source_ts TIMESTAMP, _merged_at TIMESTAMP,
+  _is_deleted BOOLEAN, _deleted_at TIMESTAMP
 ) CLUSTER BY (seller_id);
 
 CREATE TABLE IF NOT EXISTS silver.categories (
   category_id BIGINT, category_name STRING, parent_category_id BIGINT,
-  _lsn BIGINT, _op STRING, _source_ts TIMESTAMP, _merged_at TIMESTAMP
+  _lsn BIGINT, _op STRING, _source_ts TIMESTAMP, _merged_at TIMESTAMP,
+  _is_deleted BOOLEAN, _deleted_at TIMESTAMP
 );
 
 CREATE TABLE IF NOT EXISTS silver.products (
   product_id BIGINT, category_id BIGINT, product_name STRING, brand STRING, base_mrp DECIMAL(18,2),
   created_at TIMESTAMP,
-  _lsn BIGINT, _op STRING, _source_ts TIMESTAMP, _merged_at TIMESTAMP
+  _lsn BIGINT, _op STRING, _source_ts TIMESTAMP, _merged_at TIMESTAMP,
+  _is_deleted BOOLEAN, _deleted_at TIMESTAMP
 );
 
 CREATE TABLE IF NOT EXISTS silver.product_variants (
   variant_id BIGINT, product_id BIGINT, sku_code STRING, color STRING, size STRING, weight_grams INT,
-  _lsn BIGINT, _op STRING, _source_ts TIMESTAMP, _merged_at TIMESTAMP
+  _lsn BIGINT, _op STRING, _source_ts TIMESTAMP, _merged_at TIMESTAMP,
+  _is_deleted BOOLEAN, _deleted_at TIMESTAMP
 );
 
 CREATE TABLE IF NOT EXISTS silver.seller_offers (
   offer_id BIGINT, seller_id BIGINT, variant_id BIGINT, offer_price DECIMAL(18,2), cost_price DECIMAL(18,2),
   is_buy_box_winner BOOLEAN, is_active BOOLEAN, updated_at TIMESTAMP,
-  _lsn BIGINT, _op STRING, _source_ts TIMESTAMP, _merged_at TIMESTAMP
+  _lsn BIGINT, _op STRING, _source_ts TIMESTAMP, _merged_at TIMESTAMP,
+  _is_deleted BOOLEAN, _deleted_at TIMESTAMP
 ) CLUSTER BY (seller_id);
 
 CREATE TABLE IF NOT EXISTS silver.inventory (
   inventory_id BIGINT, offer_id BIGINT, seller_id BIGINT, variant_id BIGINT, stock_on_hand INT,
   reserved_stock INT, updated_at TIMESTAMP,
-  _lsn BIGINT, _op STRING, _source_ts TIMESTAMP, _merged_at TIMESTAMP
+  _lsn BIGINT, _op STRING, _source_ts TIMESTAMP, _merged_at TIMESTAMP,
+  _is_deleted BOOLEAN, _deleted_at TIMESTAMP
 ) CLUSTER BY (seller_id);
 
 CREATE TABLE IF NOT EXISTS silver.customers (
   customer_id BIGINT, full_name STRING, email STRING, phone STRING, loyalty_segment STRING,
   acquisition_channel STRING, created_at TIMESTAMP,
-  _lsn BIGINT, _op STRING, _source_ts TIMESTAMP, _merged_at TIMESTAMP
+  _lsn BIGINT, _op STRING, _source_ts TIMESTAMP, _merged_at TIMESTAMP,
+  _is_deleted BOOLEAN, _deleted_at TIMESTAMP
 ) CLUSTER BY (customer_id);
 
 CREATE TABLE IF NOT EXISTS silver.customer_addresses (
   address_id BIGINT, customer_id BIGINT, address_type STRING, city STRING, state STRING, city_tier STRING,
   pincode STRING,
-  _lsn BIGINT, _op STRING, _source_ts TIMESTAMP, _merged_at TIMESTAMP
+  _lsn BIGINT, _op STRING, _source_ts TIMESTAMP, _merged_at TIMESTAMP,
+  _is_deleted BOOLEAN, _deleted_at TIMESTAMP
 ) CLUSTER BY (customer_id);
 
 CREATE TABLE IF NOT EXISTS silver.promotions (
   promo_id BIGINT, promo_code STRING, discount_type STRING, discount_value DECIMAL(18,2),
   min_order_value DECIMAL(18,2), is_active BOOLEAN,
-  _lsn BIGINT, _op STRING, _source_ts TIMESTAMP, _merged_at TIMESTAMP
+  _lsn BIGINT, _op STRING, _source_ts TIMESTAMP, _merged_at TIMESTAMP,
+  _is_deleted BOOLEAN, _deleted_at TIMESTAMP
 );
 
 CREATE TABLE IF NOT EXISTS silver.carts (
@@ -165,8 +174,76 @@ CREATE TABLE IF NOT EXISTS silver.support_tickets (
 
 CREATE TABLE IF NOT EXISTS silver.marketing_spend (
   spend_id BIGINT, spend_date DATE, utm_source STRING, spend_amount DECIMAL(18,2),
-  _lsn BIGINT, _op STRING, _source_ts TIMESTAMP, _merged_at TIMESTAMP
+  _lsn BIGINT, _op STRING, _source_ts TIMESTAMP, _merged_at TIMESTAMP,
+  _is_deleted BOOLEAN, _deleted_at TIMESTAMP
 );
 
--- Progress marker for the CDC merge: last Bronze offset applied to Silver, per Kafka partition.
-CREATE TABLE IF NOT EXISTS silver._cdc_checkpoint (partition INT, last_offset BIGINT);
+-- =====================================================================
+-- Change Data Feed: Delta records every row-level change by table version.
+-- Silver reads the changes of Bronze, and Gold reads the changes of Silver, so each run
+-- processes only what changed since the version it last read. Safe to re-run.
+-- =====================================================================
+ALTER TABLE bronze.clickstream_raw SET TBLPROPERTIES (delta.enableChangeDataFeed = true);
+ALTER TABLE bronze.seller_events_raw SET TBLPROPERTIES (delta.enableChangeDataFeed = true);
+ALTER TABLE bronze.cdc_postgres_raw SET TBLPROPERTIES (delta.enableChangeDataFeed = true);
+ALTER TABLE silver.clickstream_events SET TBLPROPERTIES (delta.enableChangeDataFeed = true);
+ALTER TABLE silver.sellers SET TBLPROPERTIES (delta.enableChangeDataFeed = true);
+ALTER TABLE silver.categories SET TBLPROPERTIES (delta.enableChangeDataFeed = true);
+ALTER TABLE silver.products SET TBLPROPERTIES (delta.enableChangeDataFeed = true);
+ALTER TABLE silver.product_variants SET TBLPROPERTIES (delta.enableChangeDataFeed = true);
+ALTER TABLE silver.seller_offers SET TBLPROPERTIES (delta.enableChangeDataFeed = true);
+ALTER TABLE silver.inventory SET TBLPROPERTIES (delta.enableChangeDataFeed = true);
+ALTER TABLE silver.customers SET TBLPROPERTIES (delta.enableChangeDataFeed = true);
+ALTER TABLE silver.customer_addresses SET TBLPROPERTIES (delta.enableChangeDataFeed = true);
+ALTER TABLE silver.promotions SET TBLPROPERTIES (delta.enableChangeDataFeed = true);
+ALTER TABLE silver.carts SET TBLPROPERTIES (delta.enableChangeDataFeed = true);
+ALTER TABLE silver.cart_items SET TBLPROPERTIES (delta.enableChangeDataFeed = true);
+ALTER TABLE silver.orders SET TBLPROPERTIES (delta.enableChangeDataFeed = true);
+ALTER TABLE silver.order_items SET TBLPROPERTIES (delta.enableChangeDataFeed = true);
+ALTER TABLE silver.payments SET TBLPROPERTIES (delta.enableChangeDataFeed = true);
+ALTER TABLE silver.seller_payouts SET TBLPROPERTIES (delta.enableChangeDataFeed = true);
+ALTER TABLE silver.shipments SET TBLPROPERTIES (delta.enableChangeDataFeed = true);
+ALTER TABLE silver.returns_refunds SET TBLPROPERTIES (delta.enableChangeDataFeed = true);
+ALTER TABLE silver.product_reviews SET TBLPROPERTIES (delta.enableChangeDataFeed = true);
+ALTER TABLE silver.support_tickets SET TBLPROPERTIES (delta.enableChangeDataFeed = true);
+ALTER TABLE silver.marketing_spend SET TBLPROPERTIES (delta.enableChangeDataFeed = true);
+
+-- =====================================================================
+-- Data quality: rules live in a table, not in the code (seeded by 05_dq_rules.sql)
+-- =====================================================================
+CREATE SCHEMA IF NOT EXISTS dq;
+
+-- One row per rule. rule_sql is a condition a GOOD row satisfies, written against the Silver columns.
+-- action: 'quarantine' = keep the row out of Silver; 'warn' = load it and count it.
+CREATE TABLE IF NOT EXISTS dq.validation_rules (
+  rule_id STRING, target_table STRING, rule_name STRING, rule_sql STRING, action STRING, is_active BOOLEAN
+);
+
+-- Rows that failed a 'quarantine' rule: where they came from, which rules failed, and the raw message.
+CREATE TABLE IF NOT EXISTS dq.quarantine (
+  target_table STRING, kafka_partition INT, kafka_offset BIGINT, kafka_timestamp TIMESTAMP,
+  record_key STRING, failed_rules ARRAY<STRING>, payload STRING, quarantined_at TIMESTAMP, run_id STRING
+);
+
+-- One row per rule per Silver run. status: passed / warned / quarantined / error (rule could not be evaluated).
+CREATE TABLE IF NOT EXISTS dq.results (
+  run_id STRING, target_table STRING, rule_id STRING, rule_name STRING, action STRING, status STRING,
+  rows_checked BIGINT, rows_failed BIGINT, error STRING, run_ts TIMESTAMP
+);
+
+-- =====================================================================
+-- Operations: run log and schema changes
+-- =====================================================================
+CREATE SCHEMA IF NOT EXISTS ops;
+
+-- One row per layer per run, written by pipeline_run() in common.py.
+-- status: running / success / failed. A row left 'running' means the script was killed.
+CREATE TABLE IF NOT EXISTS ops.pipeline_runs (
+  run_id STRING, layer STRING, started_at TIMESTAMP, ended_at TIMESTAMP, status STRING,
+  rows_read BIGINT, rows_written BIGINT, error STRING
+);
+
+-- Columns Silver added by itself because they appeared in a source table (schema evolution).
+CREATE TABLE IF NOT EXISTS ops.schema_changes (
+  table_name STRING, column_name STRING, data_type STRING, detected_at TIMESTAMP, run_id STRING
+);

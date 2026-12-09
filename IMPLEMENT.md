@@ -44,7 +44,8 @@ ecommerce-lakehouse/
     ├── 01_setup_unity_catalog.sql        # Creates bronze, silver, gold schemas & checkpoint volume
     ├── 02_bronze_kafka_ingestion.py      # Spark Structured Streaming from Aiven Kafka (trigger availableNow=True)
     ├── 03_silver_cdc_and_streams.py      # Delta MERGE upserts for Debezium CDC + Clickstream deduplication
-    └── 04_gold_star_schema_analytics.sql # Dimensional Star Schema (dim_*, fact_*, seller scorecards, funnel)
+    ├── 04_gold_star_schema_analytics.py  # Dimensional Star Schema (dim_*, fact_*, seller scorecards, funnel)
+    └── 05_dq_rules.sql                   # Data quality rules, loaded into {catalog}.dq.validation_rules
 ```
 
 ---
@@ -61,7 +62,7 @@ POSTGRES_USER=ecom_user
 POSTGRES_PASSWORD=ecom_password
 
 # Aiven Cloud Kafka (SASL/SSL)
-AIVEN_BOOTSTRAP_SERVERS=kafka-a4ab090-musa786ps4-4467.c.aivencloud.com:<SASL_PORT>
+AIVEN_BOOTSTRAP_SERVERS=<your-service>.aivencloud.com:<SASL_PORT>
 AIVEN_SASL_USERNAME=avnadmin
 AIVEN_SASL_PASSWORD=<YOUR_AIVEN_PASSWORD>
 AIVEN_SECURITY_PROTOCOL=SASL_SSL
@@ -259,18 +260,24 @@ Runs **4 concurrent daemon threads**. **Each thread owns its own Postgres connec
 - **Stream 2 (Unified Debezium CDC):** Subscribes to the single topic `ecom_cdc.all` and appends raw key/value + Kafka metadata into `{catalog}.bronze.cdc_postgres_raw`.
 
 ### C. Silver Layer (`03_silver_cdc_and_streams.py`)
-- **Clickstream Deduplication:** an incremental batch job in plain Spark SQL. It takes the Bronze rows not processed before (`silver._clickstream_checkpoint`, last offset per Kafka partition, read from one pinned Bronze table version), parses the JSON, keeps one copy per `event_id`, and runs `MERGE INTO {catalog}.silver.clickstream_events ... ON event_id WHEN NOT MATCHED THEN INSERT`. *Reason for a MERGE instead of a watermarked stream: a watermark removes duplicates only within its time limit and silently drops events that are later than it; the MERGE has no time limit, so one mechanism covers both.*
+- **Clickstream Deduplication:** an incremental batch job in plain Spark SQL. It takes the Bronze rows not processed before (read through Delta Change Data Feed: `table_changes` on the Bronze table from the last version applied, kept in `silver._cdf_progress`, to the current version), parses the JSON, keeps one copy per `event_id`, and runs `MERGE INTO {catalog}.silver.clickstream_events ... ON event_id WHEN NOT MATCHED THEN INSERT`. *Reason for a MERGE instead of a watermarked stream: a watermark removes duplicates only within its time limit and silently drops events that are later than it; the MERGE has no time limit, so one mechanism covers both.*
 - **Late-arriving data:**
   - *Clickstream:* a late event is new to Silver whenever it arrives, so the MERGE inserts it however late it is.
-  - *Effect on Gold:* a late event gets a fresh `_loaded_at`, so the next Gold run recalculates its session and the funnel day it belongs to, including a past day.
+  - *Effect on Gold:* a late event is a new row in Silver whenever it arrives, so the next Gold run recalculates its session and the funnel day it belongs to, including a past day.
   - *Database changes out of order:* handled by the LSN comparison in the CDC merge. An order line that arrives before its order is added to `fact_order_items` in the run where the order arrives.
 - **CDC State Reconstruction (`MERGE INTO`):** an incremental batch job in plain Spark SQL (no `foreachBatch`). *Reason: `foreachBatch` runs custom Python in a server-side sandbox, and that sandbox failed to start on Free Edition through Databricks Connect (`ISOLATION_STARTUP_FAILURE`), tested 2026-12-02.*
-  1. Stages the Bronze rows not yet applied, tracked per Kafka partition in `{catalog}.silver._cdc_checkpoint`, into `{catalog}.silver._cdc_batch`, extracting `after`, `op`, `source.table`, `source.lsn` and `ts_ms`.
+  1. Stages the Bronze rows not yet applied, read through Delta Change Data Feed from the last Bronze version applied (`{catalog}.silver._cdf_progress`; a table version, not a Kafka offset, because offsets restart from zero if the Kafka service is recreated), into `{catalog}.silver._cdc_batch`, extracting `after`, `op`, `source.table`, `source.lsn` and `ts_ms`.
   2. For each of the **20** tables: filters to `op IN ('c', 'u', 'r')`, keeps the row with the highest `source.lsn` per primary key (tie-break: Kafka `offset`; `ts_ms` is **not** used because all changes in one transaction share it), and casts types (decimal strings to `DECIMAL`, ISO-8601 strings to `TIMESTAMP`, epoch-day integers to `DATE`).
   3. Executes Delta `MERGE INTO {catalog}.silver.<table>` storing `_lsn`, with `WHEN MATCHED AND s._lsn > t._lsn THEN UPDATE` and `WHEN NOT MATCHED THEN INSERT`, so replays never overwrite newer state.
   4. Advances the checkpoint to exactly what was staged.
+- **Config-driven data quality:** rules are rows in `{catalog}.dq.validation_rules` (`rule_id, target_table, rule_name, rule_sql, action, is_active`), seeded from `05_dq_rules.sql`. Before each MERGE, `check_quality()` stages the new typed rows in `{catalog}.silver._dq_batch` and evaluates every active rule for the table (a row fails when `rule_sql` is false or NULL).
+  - `action = 'quarantine'`: failing rows are written to `{catalog}.dq.quarantine` (keyed by Kafka partition, offset and timestamp, with `failed_rules` and the raw payload) and excluded from the MERGE. `action = 'warn'`: rows are loaded and counted.
+  - One row per rule per run is appended to `{catalog}.dq.results` (`rows_checked`, `rows_failed`, `status`).
+  - A rule that fails to evaluate is recorded with status `error` and skipped, so a bad rule never stops the load.
+  - Rules run before deduplication, so a quarantined newer version leaves the last good version in Silver.
+  - The simulator injects failures for all 15 rules: `BAD_DATA_RATE` (env `SIM_BAD_DATA_RATE`, default 0.05) of click events, new orders and new order items get one defect. Orders and order items are corrected in the same transaction (bad version, then good version, both captured by CDC). `postgres/schema.sql` therefore leaves `orders.customer_id`, `orders.order_status`, `order_items.order_id` and `order_items.quantity` unenforced.
 
-### D. Gold Layer Dimensional Star Schema (`04_gold_star_schema_analytics.sql`)
+### D. Gold Layer Dimensional Star Schema (`04_gold_star_schema_analytics.py`)
 - **Dimensions:** `{catalog}.gold.dim_sellers`, `{catalog}.gold.dim_customers`, `{catalog}.gold.dim_products_variants`. These reflect current state only (Silver keeps the latest row per key; no SCD2 history).
 - **Facts:** `{catalog}.gold.fact_sessions` (one row per clickstream session: funnel steps reached, orders and revenue) and `{catalog}.gold.fact_order_items` (line-item GMV, discount amount, platform commission fee, net seller payout, and shipment SLA breach flag).
   - Order-level `discount_amount` is allocated to line items pro rata: `discount * (quantity * unit_price) / gross_amount`.
@@ -278,12 +285,12 @@ Runs **4 concurrent daemon threads**. **Each thread owns its own Postgres connec
   - `{catalog}.gold.agg_seller_scorecard` (cancellation rate, SLA breach %, return rate, average review rating, total net payout).
   - `{catalog}.gold.agg_funnel_conversion` (session-to-order conversion by `utm_source`, calculated from `gold.fact_sessions`, which joins `silver.clickstream_events` to `silver.orders` on `session_id`; ROAS = attributed `net_amount` / `marketing_spend.spend_amount` per `utm_source` and day).
 - **Incremental refresh (no full rebuilds):**
-  1. The logic of every Gold table lives in a view (`gold.v_<table>`).
-  2. Each run takes a time window: Silver rows loaded after the value saved in `gold._watermark`, up to the newest row visible at the start of the run. Silver CDC tables carry `_merged_at`; `silver.clickstream_events` carries `_loaded_at`.
-  3. `gold._changed_*` tables list the keys touched in that window (for example an order line changes when the line, its order, payment, shipment, payout or return changes).
-  4. Each table is `MERGE`d from its view filtered to those keys. Aggregates are recalculated only for the affected sellers and days.
+  1. The query that defines each Gold table is written once, in `GOLD_QUERIES` in `04_gold_star_schema_analytics.py`. No views are used.
+  2. Change Data Feed is enabled on every Bronze and Silver table (`delta.enableChangeDataFeed`). The script reads, per Silver table, the last version processed (`gold._cdf_progress`) and selects the rows inserted or updated since then with `table_changes`; on the first run it takes the whole table.
+  3. `gold._changed_*` tables list the keys touched by those rows (for example an order line changes when the line, its order, payment, shipment, payout or return changes).
+  4. Each table is `MERGE`d from its defining query filtered to those keys. Aggregates are recalculated only for the affected sellers and days.
   5. The watermark is saved last, so a failed run is repeated in full by the next one; every `MERGE` is safe to repeat.
-  - Steps 03 and 04 must not run at the same time. `TRUNCATE TABLE gold._watermark` forces a full refresh.
+  - Versions are exact, so Silver may write while Gold runs. `TRUNCATE TABLE gold._cdf_progress` forces a full refresh. Change records are removed with old files after about 7 days, so each layer must run at least weekly.
 
 ---
 

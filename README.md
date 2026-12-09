@@ -86,9 +86,10 @@ From VS Code or a terminal (compute runs on Databricks serverless):
 ```bash
 .venv-spark/bin/python databricks/00_kafka_smoke_test.py                                # once: proves Databricks can reach Kafka
 .venv-spark/bin/python databricks/run_sql.py databricks/01_setup_unity_catalog.sql      # once: schemas and tables
+.venv-spark/bin/python databricks/run_sql.py databricks/05_dq_rules.sql                 # once, and after editing the rules
 .venv-spark/bin/python databricks/02_bronze_kafka_ingestion.py                          # Kafka -> bronze
 .venv-spark/bin/python databricks/03_silver_cdc_and_streams.py                          # bronze -> silver
-.venv-spark/bin/python databricks/run_sql.py databricks/04_gold_star_schema_analytics.sql   # silver -> gold
+.venv-spark/bin/python databricks/04_gold_star_schema_analytics.py   # silver -> gold
 ```
 
 Steps 02 to 04 are the regular refresh; each processes only what is new and then stops.
@@ -96,9 +97,8 @@ Steps 02 to 04 are the regular refresh; each processes only what is new and then
 | Layer | How it finds what is new |
 |---|---|
 | Bronze | Kafka offsets saved in the stream checkpoint |
-| Silver clickstream | Last bronze offset applied, kept in `silver._clickstream_checkpoint` |
-| Silver database tables | Last bronze offset applied, kept in `silver._cdc_checkpoint` |
-| Gold | Silver rows loaded since the time saved in `gold._watermark`; only the affected order lines, sessions, sellers and days are recalculated |
+| Silver (clickstream and database tables) | Delta Change Data Feed of the bronze tables; last bronze version applied is kept in `silver._cdf_progress` |
+| Gold | Delta Change Data Feed of the silver tables; last silver version read is kept in `gold._cdf_progress`. Only the affected order lines, sessions, sellers and days are recalculated |
 
 **Duplicates and late events.** Silver adds a clickstream event only if its `event_id` is not
 already there, so duplicates are removed and a late event is kept however late it arrives. Gold
@@ -107,8 +107,12 @@ twice, 3% of events 15 to 45 minutes late and 0.3% of events 2 to 6 hours late
 (`SIM_VERY_LATE_EVENT_RATE` changes the last rate).
 
 Step 04 ends by printing how many keys changed in that run. To rebuild gold in full, run
-`TRUNCATE TABLE workspace.gold._watermark` and then step 04. Do not run steps 03 and 04 at the
-same time.
+`TRUNCATE TABLE workspace.gold._cdf_progress` and then step 04.
+
+Change Data Feed is switched on for every bronze and silver table by step 01. Delta then records
+each inserted or updated row by table version, and each layer asks only for the changes after the
+version it last read. Run steps 03 and 04 at least once a week: the change records are cleaned up
+with old table files after about 7 days, and a layer that falls further behind needs a full rebuild.
 
 **In the Databricks UI:** link the GitHub repo as a Git folder (branch `dev`), run
 `python databricks/setup_secrets.py` once locally to store the Aiven settings in the `ecom` secret
@@ -124,6 +128,46 @@ scope, then open and run the same files in order. This path has not been tested 
   seed again; the lakehouse keeps its history.
 - The purger skips its run and logs a warning whenever Debezium is stopped, behind by more than
   5 MB, or its replication slot is missing. That is the safety check working.
+
+## Moving to a new Kafka service
+
+If the Aiven service is replaced (for example the free service expired):
+
+1. Put the new address and password in `.env` and the new certificate in `certs/ca.pem`.
+2. `.venv/bin/python simulator/create_topics.py`
+3. `sudo docker compose up -d --force-recreate debezium`
+4. Delete the three `bronze_*` folders in the `workspace.bronze.checkpoints` volume. They hold
+   positions in the old Kafka; without this step 02 fails.
+
+Silver and gold need no reset: they track progress by Delta table version, not by Kafka position.
+Debezium continues from its saved position in Postgres and sends what it could not deliver.
+
+## Data quality rules
+
+Silver checks every new row before loading it. The rules are rows in the table
+`workspace.dq.validation_rules`, not code, so a rule is added or changed without touching the pipeline.
+They are kept in `databricks/05_dq_rules.sql`; edit that file and run it again.
+
+- `rule_sql` is a condition a good row satisfies, for example `quantity > 0`. A row fails when it is false or NULL.
+- `action = quarantine`: the row goes to `workspace.dq.quarantine` (with the rules it failed and the raw message) and is not loaded.
+- `action = warn`: the row is loaded and the failure is only counted.
+- Every run writes one row per rule to `workspace.dq.results` (rows checked, rows failed, status).
+- A rule that cannot be evaluated (wrong SQL, unknown action) is recorded with status `error` and skipped; the load continues.
+
+Rules exist for `clickstream_events`, `orders` and `order_items`. Any of the other silver tables is
+checked as soon as a rule names it in `target_table`.
+
+When a newer version of an order is quarantined, silver keeps the last good version of that order.
+
+The simulator produces failures for every rule: 5% of click events, new orders and new order items
+carry one defect (`SIM_BAD_DATA_RATE` in `.env`, default `0.05`; `0` gives clean data). A bad order or
+order item is corrected in Postgres in the same transaction, so CDC delivers the bad version
+(quarantined or warned) followed by the good one (loaded). Bad click events are never corrected.
+
+```sql
+SELECT * FROM workspace.dq.results ORDER BY run_ts DESC, rule_id;
+SELECT target_table, record_key, failed_rules, payload FROM workspace.dq.quarantine ORDER BY quarantined_at DESC;
+```
 
 ## What to look at in Databricks
 

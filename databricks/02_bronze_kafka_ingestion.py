@@ -10,27 +10,16 @@ before it is read here is lost. If that ever happens the stream fails loudly (fa
 rather than skipping the gap silently.
 
 Local:      python databricks/02_bronze_kafka_ingestion.py
-Workspace:  run this file from the Git folder.
+Workspace:  task `bronze` of the job created by databricks/create_job.py.
 """
 import os
 import sys
 
-try:
-    from dotenv import find_dotenv, load_dotenv
-
-    load_dotenv(find_dotenv(usecwd=True))
-except ImportError:
-    pass
-
-try:
-    spark  # Already initialized inside Databricks Workspace
-except NameError:
-    from databricks.connect import DatabricksSession
-
-    spark = DatabricksSession.builder.serverless(True).getOrCreate()
-
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)) if "__file__" in globals() else os.getcwd())
-from common import CATALOG, TOPIC_CDC, TOPIC_CLICKSTREAM, TOPIC_SELLER_EVENTS, kafka_options  # noqa: E402
+from common import (CATALOG, TOPIC_CDC, TOPIC_CLICKSTREAM, TOPIC_SELLER_EVENTS,  # noqa: E402
+                    get_spark, kafka_options, pipeline_run)
+
+spark = None  # set in main()
 
 CHECKPOINTS = f"/Volumes/{CATALOG}/bronze/checkpoints"
 
@@ -66,9 +55,21 @@ def start_stream(topic, table):
     )
 
 
-queries = [(table, start_stream(topic, table)) for topic, table in STREAMS]
-for table, query in queries:
-    query.awaitTermination()
-    if query.exception() is not None:
-        raise query.exception()
-    print(f"bronze.{table}: {spark.table(f'{CATALOG}.bronze.{table}').count()} rows total")
+def main():
+    global spark
+    spark = get_spark()
+    with pipeline_run(spark, "bronze") as run:
+        before = {table: spark.table(f"{CATALOG}.bronze.{table}").count() for _, table in STREAMS}
+        queries = [(table, start_stream(topic, table)) for topic, table in STREAMS]
+        for table, query in queries:
+            query.awaitTermination()
+            if query.exception() is not None:
+                raise query.exception()
+            total = spark.table(f"{CATALOG}.bronze.{table}").count()
+            run["rows_read"] += total - before[table]
+            run["rows_written"] += total - before[table]
+            print(f"bronze.{table}: {total - before[table]} new rows, {total} rows total")
+
+
+if __name__ == "__main__":
+    main()

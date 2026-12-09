@@ -46,6 +46,10 @@ services:
       AIVEN_SASL_PASSWORD: ${AIVEN_SASL_PASSWORD}
       AIVEN_SECURITY_PROTOCOL: ${AIVEN_SECURITY_PROTOCOL:-SASL_SSL}
       AIVEN_SASL_MECHANISM: ${AIVEN_SASL_MECHANISM:-SCRAM-SHA-256}
+    # Public DNS servers: some networks (for example phone hotspots) do not resolve the Aiven host.
+    dns:
+      - 8.8.8.8
+      - 1.1.1.1
     ports:
       - "8080:8080"   # health: http://localhost:8080/q/health
     volumes:
