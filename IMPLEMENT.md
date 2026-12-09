@@ -108,7 +108,7 @@ Debezium Server replaces Kafka Connect because Connect needs 3 internal topics, 
 - `publication.autocreate.mode`: `filtered`
 - `topic.prefix`: `ecom_cdc`
 - `decimal.handling.mode`: `string` *(money stays exact; Silver casts to `DECIMAL(18,2)`)*
-- **`skipped.operations`: `d`** *(Critical: ignores physical purge `DELETE` events from the local cleanup worker so Databricks Silver tables retain 100% of historical records; business cancellations use `UPDATE order_status = 'CANCELLED'`)*
+- **`skipped.operations`: `t`** *(deletes are captured; Silver soft-deletes master data and ignores the purger's deletes on the ten purged tables, so it still retains every order; business cancellations use `UPDATE order_status = 'CANCELLED'`)*
 - `table.include.list`: all 20 public transactional and master tables (not `debezium_heartbeat`).
 - `heartbeat.interval.ms`: `10000` and `heartbeat.action.query`: `INSERT INTO public.debezium_heartbeat (id, ts) VALUES (1, now()) ON CONFLICT (id) DO UPDATE SET ts = now()` *(keeps `confirmed_flush_lsn` advancing when WAL comes from `VACUUM FULL` or other non-captured activity; without it the purger's lag check never clears)*
 - `offset.storage.file.filename`: `/debezium/data/offsets.dat`, `offset.flush.interval.ms`: `5000`
@@ -276,9 +276,14 @@ Runs **4 concurrent daemon threads**. **Each thread owns its own Postgres connec
   - A rule that fails to evaluate is recorded with status `error` and skipped, so a bad rule never stops the load.
   - Rules run before deduplication, so a quarantined newer version leaves the last good version in Silver.
   - The simulator injects failures for all 15 rules: `BAD_DATA_RATE` (env `SIM_BAD_DATA_RATE`, default 0.05) of click events, new orders and new order items get one defect. Orders and order items are corrected in the same transaction (bad version, then good version, both captured by CDC). `postgres/schema.sql` therefore leaves `orders.customer_id`, `orders.order_status`, `order_items.order_id` and `order_items.quantity` unenforced.
+- **Soft deletes:** `op = 'd'` events mark the row (`_is_deleted`, `_deleted_at`) in the ten tables of `SOFT_DELETE_TABLES`; deletes on the ten purged tables are ignored.
+- **Schema evolution:** `evolve_schema()` infers the fields of the incoming `after` JSON (`schema_of_json_agg`), adds missing columns to the Silver table and logs them in `{catalog}.ops.schema_changes`.
+- **SCD Type 2:** `run_history()` maintains `seller_offers_history`, `sellers_history`, `customer_addresses_history` (`valid_from`, `valid_to`, `is_current`) with one MERGE per table; a new version only when a tracked column changes; own progress source `scd2`.
+- **Run log:** every script wraps its work in `pipeline_run()` (`common.py`), which writes `{catalog}.ops.pipeline_runs`; `07_pipeline_status.py` reports last runs and freshness.
+- **Maintenance / governance / orchestration / tests:** `06_table_maintenance.py`, `08_governance.sql` (column masks + PII tags on `gold.dim_customers`), `create_job.py` (Databricks jobs from Git source, serverless), `tests/` + `.github/workflows/tests.yml`.
 
 ### D. Gold Layer Dimensional Star Schema (`04_gold_star_schema_analytics.py`)
-- **Dimensions:** `{catalog}.gold.dim_sellers`, `{catalog}.gold.dim_customers`, `{catalog}.gold.dim_products_variants`. These reflect current state only (Silver keeps the latest row per key; no SCD2 history).
+- **Dimensions:** `{catalog}.gold.dim_sellers`, `{catalog}.gold.dim_customers`, `{catalog}.gold.dim_products_variants`. These reflect current state only; history is kept in the Silver `*_history` tables (SCD Type 2).
 - **Facts:** `{catalog}.gold.fact_sessions` (one row per clickstream session: funnel steps reached, orders and revenue) and `{catalog}.gold.fact_order_items` (line-item GMV, discount amount, platform commission fee, net seller payout, and shipment SLA breach flag).
   - Order-level `discount_amount` is allocated to line items pro rata: `discount * (quantity * unit_price) / gross_amount`.
 - **Business Scorecards & Funnel Views:**

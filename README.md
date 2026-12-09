@@ -114,9 +114,47 @@ each inserted or updated row by table version, and each layer asks only for the 
 version it last read. Run steps 03 and 04 at least once a week: the change records are cleaned up
 with old table files after about 7 days, and a layer that falls further behind needs a full rebuild.
 
-**In the Databricks UI:** link the GitHub repo as a Git folder (branch `dev`), run
-`python databricks/setup_secrets.py` once locally to store the Aiven settings in the `ecom` secret
-scope, then open and run the same files in order. This path has not been tested yet.
+## Running inside Databricks (scheduled job)
+
+```bash
+.venv-spark/bin/python databricks/setup_secrets.py        # once: Kafka settings -> secret scope `ecom`
+git push origin dev                                        # the jobs run the code on GitHub, branch dev
+.venv-spark/bin/python databricks/create_job.py           # creates or updates both jobs (schedules paused)
+.venv-spark/bin/python databricks/create_job.py --run     # same, then runs the refresh once and waits
+```
+
+- `ecom_lakehouse_refresh`: bronze → silver → gold → status, every 30 minutes.
+- `ecom_lakehouse_maintenance`: OPTIMIZE and VACUUM, daily.
+- Each task is retried twice, runs only if the previous one succeeded, and a failed run sends an email.
+- Schedules start paused: unpause them in **Jobs & Pipelines** (or pass `--unpause`).
+- After changing code, push to `dev`; the next run uses it.
+
+## Other pipeline features
+
+| Feature | Where | How to see it |
+|---|---|---|
+| Run log | `workspace.ops.pipeline_runs` | `.venv-spark/bin/python databricks/07_pipeline_status.py` |
+| History (SCD Type 2) | `silver.seller_offers_history`, `sellers_history`, `customer_addresses_history` | query below |
+| Soft deletes | `_is_deleted`, `_deleted_at` on the ten master-data silver tables | `SELECT * FROM workspace.silver.customer_addresses WHERE _is_deleted` |
+| Schema evolution | new source columns are added to silver automatically | `SELECT * FROM workspace.ops.schema_changes` |
+| Maintenance | OPTIMIZE and VACUUM on every table | `.venv-spark/bin/python databricks/06_table_maintenance.py` |
+| PII masking | masks on `gold.dim_customers` (name, email, phone) | `.venv-spark/bin/python databricks/run_sql.py databricks/08_governance.sql` (once, after the first gold run) |
+| Unit tests | `tests/`, run by GitHub Actions on every push | `.venv-spark/bin/python -m pytest -q` |
+
+```sql
+-- Price history of one offer, and the price that was valid when each order line was placed
+SELECT offer_id, offer_price, valid_from, valid_to, is_current
+FROM workspace.silver.seller_offers_history WHERE offer_id = 1 ORDER BY valid_from;
+
+SELECT f.order_item_id, f.ordered_at, f.unit_price, h.offer_price AS list_price_at_order
+FROM workspace.gold.fact_order_items f
+JOIN workspace.silver.seller_offers_history h
+  ON h.offer_id = f.offer_id AND f.ordered_at >= h.valid_from
+ AND (h.valid_to IS NULL OR f.ordered_at < h.valid_to)
+LIMIT 20;
+```
+
+After changing `debezium/application.properties`, restart Debezium: `sudo docker compose restart debezium`.
 
 ## Rules that protect your data
 

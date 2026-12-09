@@ -86,7 +86,7 @@ def main():
         run = client.jobs.run_now(job_id=refresh).result()
         for t in run.tasks:
             print(f"  {t.task_key:8} {t.state.result_state.value if t.state.result_state else t.state.life_cycle_state.value}")
-        print(f"Run {run.run_id}: {run.state.result_state.value}  {run.run_page_url.split('?')[0].split('/')[-1] and ''}".rstrip())
+        print(f"Run {run.run_id}: {run.state.result_state.value}")
 
 
 if __name__ == "__main__":

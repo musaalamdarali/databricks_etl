@@ -38,9 +38,9 @@ gold (business).
 | Store | Postgres 16 | Laptop, Docker | `postgres/schema.sql` | `sudo docker compose up -d` |
 | Capture | Debezium Server 2.7 | Laptop, Docker | `debezium/application.properties` | `sudo docker compose up -d` |
 | Transport | Aiven Kafka (free tier) | Cloud | `simulator/create_topics.py` | Always on |
-| Bronze | Spark Structured Streaming | Databricks serverless | `databricks/02_bronze_kafka_ingestion.py` | Run on demand |
-| Silver | Spark SQL (`MERGE`) | Databricks serverless | `databricks/03_silver_cdc_and_streams.py` | Run on demand |
-| Gold | Spark SQL (`MERGE`) | Databricks serverless | `databricks/04_gold_star_schema_analytics.py` | Run on demand |
+| Bronze | Spark Structured Streaming | Databricks serverless | `databricks/02_bronze_kafka_ingestion.py` | Databricks job, or by hand |
+| Silver | Spark SQL (`MERGE`) | Databricks serverless | `databricks/03_silver_cdc_and_streams.py` | Databricks job, or by hand |
+| Gold | Spark SQL (`MERGE`) | Databricks serverless | `databricks/04_gold_star_schema_analytics.py` | Databricks job, or by hand |
 
 The laptop side runs continuously. The Databricks side runs only when started; each run processes
 what is new and then stops.
@@ -116,8 +116,10 @@ insert and update in order:
 
 Two settings matter for the design:
 
-- **Deletes are not sent** (`skipped.operations=d`). When the purger deletes old orders from
-  Postgres, the lakehouse never hears about it and keeps the rows.
+- **Deletes are sent** (only truncates are skipped). Silver decides what a delete means: for
+  master data (addresses, offers, sellers and the other tables the purger never touches) the row is
+  marked deleted; for the ten tables the purger empties, the delete is ignored, so the lakehouse
+  keeps every order.
 - **All 20 tables go to one Kafka topic,** `ecom_cdc.all`, because the Aiven free tier allows only
   5 topics. Each message says which table it came from.
 
@@ -191,8 +193,42 @@ Delta Change Data Feed. The last bronze version applied is kept in `workspace.si
 - `MERGE`s into the silver table, updating a row only when the incoming version is newer.
 - Stamps each row with `_merged_at`.
 
-The result is the current state of every row ever created. Because deletes never arrive, silver
-keeps orders that the purger has already removed from Postgres.
+The result is the current state of every row ever created. Silver keeps orders that the purger has
+already removed from Postgres, because deletes on those tables are ignored.
+
+### Deletes (soft delete)
+
+A delete arrives from Debezium as a message with `op = 'd'`. For the ten master-data tables
+(`SOFT_DELETE_TABLES` in the script) silver keeps the row and sets `_is_deleted = true` and
+`_deleted_at`, using the same "only if newer" rule as updates. Gold ignores a deleted address when
+it picks a customer's city. The simulator produces real deletes: a customer removes a spare address
+that no order uses.
+
+### Schema evolution
+
+Before merging a table, silver compares the fields in the incoming JSON with the columns of the
+silver table. A field that is new is added with `ALTER TABLE ... ADD COLUMNS` and recorded in
+`workspace.ops.schema_changes`. Example: `orders.gift_wrap` was added in Postgres after go-live and
+appeared in `silver.orders` on the next run with no code change. Numbers, booleans and text get
+their type from the JSON; decimals and timestamps arrive as text and are added as `STRING`. Gold
+only uses a new column once its query is changed.
+
+### History (SCD Type 2)
+
+The silver tables above hold only the latest version of each row. For three tables every version
+is also kept, in `silver.seller_offers_history`, `silver.sellers_history` and
+`silver.customer_addresses_history`:
+
+| Column | Meaning |
+|---|---|
+| `valid_from` | When this version started (time of the change in Postgres) |
+| `valid_to` | When the next version replaced it; NULL for the current version |
+| `is_current` | True for the latest version of the row |
+
+A new version is recorded only when a tracked column changes (for an offer: `offer_price`,
+`cost_price`, `is_active`), so an update that touches nothing of interest adds no row. One `MERGE`
+inserts the new versions and closes the one they replace. History has its own progress marker
+(`scd2` in `silver._cdf_progress`), so its first run rebuilt the full history from bronze.
 
 Seller events stay in bronze; no silver table uses them yet.
 
@@ -284,8 +320,53 @@ sudo docker compose up -d                          # Postgres + Debezium
 
 One-time setup steps (topics, schemas, the Kafka connection test) are in [README.md](README.md).
 
-The Databricks scripts are started from the laptop, but the Spark work runs on Databricks
-serverless compute; the laptop only sends the instructions.
+Started from the laptop, the Spark work still runs on Databricks serverless compute; the laptop
+only sends the instructions.
+
+### Orchestration: the Databricks job
+
+`databricks/create_job.py` creates two jobs in the workspace:
+
+| Job | Tasks | Schedule |
+|---|---|---|
+| `ecom_lakehouse_refresh` | `bronze` → `silver` → `gold` → `status` | Every 30 minutes |
+| `ecom_lakehouse_maintenance` | `maintenance` (OPTIMIZE and VACUUM) | Daily at 03:30 IST |
+
+- The jobs take the code from the GitHub repository (branch `dev`), so what runs is what was pushed.
+- A task starts only when the one before it succeeded, and is retried twice.
+- Only one run at a time, so two runs never write the same tables together.
+- A failed run emails the person who created the job.
+- Kafka settings come from the Databricks secret scope `ecom` (`databricks/setup_secrets.py`).
+- Both schedules are created paused. Unpause them in **Jobs & Pipelines** when the simulator and
+  Kafka are running.
+
+### Run log and freshness
+
+Every script records its run in `workspace.ops.pipeline_runs`: a row with status `running` at the
+start, then `success` or `failed` with rows read, rows written and the error text. The three layers
+of one job run share a `run_id`. `databricks/07_pipeline_status.py` prints the latest run of each
+layer and how old the newest data is in bronze, silver and gold, and marks anything older than the
+limit as stale.
+
+### Table maintenance
+
+`databricks/06_table_maintenance.py` runs `OPTIMIZE` (merges the many small files left by frequent
+MERGEs) and `VACUUM` (removes files older than 7 days that are no longer used) on every table.
+VACUUM also removes old change records, so it is skipped when silver or gold has not completed a
+run in the last 6 days.
+
+### Governance: customer personal data
+
+`databricks/08_governance.sql` puts column masks on `gold.dim_customers`: name, email and phone are
+shown in full only to members of the account group `pii_readers`; everyone else sees `F***`,
+`f***@example.com`, `******4803`. PII columns in silver and gold carry a `pii` tag. Analysts should
+be given the gold schema only, because bronze and silver hold the raw values.
+
+### Tests and CI
+
+`tests/` holds unit tests that need no Spark, Kafka or Postgres: the quality-check logic (with a
+stand-in for Spark), the SQL builders, the rule file, and the simulator's bad-data logic. GitHub
+Actions (`.github/workflows/tests.yml`) runs them on every push and pull request.
 
 ## 12. One order, followed end to end
 
@@ -296,9 +377,9 @@ serverless compute; the laptop only sends the instructions.
 4. Over the next minutes the order is shipped and delivered; each status change is an update in
    Postgres and another message in Kafka.
 5. The order is closed, and a few minutes later the purger deletes it from Postgres.
-6. Bronze loads all of those messages as raw rows.
-7. Silver keeps the latest version of the order and its lines. The delete never arrived, so the
-   order stays.
+6. Bronze loads all of those messages as raw rows, including the delete.
+7. Silver keeps the latest version of the order and its lines. The purger's delete is ignored, so
+   the order stays.
 8. Gold adds the order lines to `fact_order_items`, updates the seller's scorecard, marks the
    session as converted in `fact_sessions`, and updates that day's funnel numbers.
 
@@ -313,9 +394,6 @@ serverless compute; the laptop only sends the instructions.
 
 **Not done yet:**
 
-- Nothing is committed to git or pushed to GitHub.
-- Running the scripts inside Databricks (Git folder, secrets, scheduled job) is prepared but
-  untested; today a person starts each refresh.
 - Seller events are loaded into bronze but not used in silver or gold.
 - Rates above the current one have not been load-tested.
 - `.env.example` is missing, although the README refers to it.
