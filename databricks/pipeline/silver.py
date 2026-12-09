@@ -38,7 +38,9 @@ Workspace:  task `silver` of the job created by databricks/ops/create_job.py.
 import os
 import sys
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))   # databricks/, where common.py is
+# common.py is one folder up. Inside a Databricks job __file__ is not defined; the working directory is this folder.
+HERE = os.path.dirname(os.path.abspath(__file__)) if "__file__" in globals() else os.getcwd()
+sys.path.insert(0, os.path.dirname(HERE))
 from common import CATALOG, RUN_ID, get_spark, pipeline_run  # noqa: E402
 
 BRONZE = f"{CATALOG}.bronze"
