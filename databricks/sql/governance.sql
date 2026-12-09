@@ -1,6 +1,6 @@
 -- Governance: protect customer personal data (PII).
 -- Run after the first Gold run (gold.dim_customers must exist). Safe to re-run.
--- Local:  python databricks/run_sql.py databricks/08_governance.sql
+-- Local:  python databricks/run_sql.py databricks/sql/governance.sql
 --
 -- 1. Column masks on gold.dim_customers: name, email and phone are shown in full only to members
 --    of the account group `pii_readers`; everyone else sees a masked value. The pipeline is not

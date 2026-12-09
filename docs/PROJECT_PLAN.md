@@ -2,7 +2,7 @@
 
 This document explains the whole pipeline as it is built today: what generates the data, where it
 is stored, how it travels, and which code runs each step. For setup commands see
-[README.md](README.md); for design decisions and their reasons see [IMPLEMENT.md](IMPLEMENT.md).
+[README.md](../README.md); for design decisions and their reasons see [IMPLEMENT.md](IMPLEMENT.md).
 
 ## 1. The pipeline in one picture
 
@@ -38,9 +38,9 @@ gold (business).
 | Store | Postgres 16 | Laptop, Docker | `postgres/schema.sql` | `sudo docker compose up -d` |
 | Capture | Debezium Server 2.7 | Laptop, Docker | `debezium/application.properties` | `sudo docker compose up -d` |
 | Transport | Aiven Kafka (free tier) | Cloud | `simulator/create_topics.py` | Always on |
-| Bronze | Spark Structured Streaming | Databricks serverless | `databricks/02_bronze_kafka_ingestion.py` | Databricks job, or by hand |
-| Silver | Spark SQL (`MERGE`) | Databricks serverless | `databricks/03_silver_cdc_and_streams.py` | Databricks job, or by hand |
-| Gold | Spark SQL (`MERGE`) | Databricks serverless | `databricks/04_gold_star_schema_analytics.py` | Databricks job, or by hand |
+| Bronze | Spark Structured Streaming | Databricks serverless | `databricks/pipeline/bronze.py` | Databricks job, or by hand |
+| Silver | Spark SQL (`MERGE`) | Databricks serverless | `databricks/pipeline/silver.py` | Databricks job, or by hand |
+| Gold | Spark SQL (`MERGE`) | Databricks serverless | `databricks/pipeline/gold.py` | Databricks job, or by hand |
 
 The laptop side runs continuously. The Databricks side runs only when started; each run processes
 what is new and then stops.
@@ -149,9 +149,9 @@ That is why bronze must run at least once a day.
 
 ## 7. Bronze: raw data in Databricks
 
-**Code:** `databricks/02_bronze_kafka_ingestion.py`
+**Code:** `databricks/pipeline/bronze.py`
 **Source:** the three Kafka data topics.
-**Run:** `.venv-spark/bin/python databricks/02_bronze_kafka_ingestion.py`
+**Run:** `.venv-spark/bin/python databricks/pipeline/bronze.py`
 
 | Kafka topic | Bronze table |
 |---|---|
@@ -171,9 +171,9 @@ Bronze is the permanent raw copy. If a later step has a bug, silver and gold can
 
 ## 8. Silver: clean, current data
 
-**Code:** `databricks/03_silver_cdc_and_streams.py` (Python that runs Spark SQL)
+**Code:** `databricks/pipeline/silver.py` (Python that runs Spark SQL)
 **Source:** the bronze tables.
-**Run:** `.venv-spark/bin/python databricks/03_silver_cdc_and_streams.py`
+**Run:** `.venv-spark/bin/python databricks/pipeline/silver.py`
 
 Silver has two parts. Both take only the rows added to bronze since the last run, read through
 Delta Change Data Feed. The last bronze version applied is kept in `workspace.silver._cdf_progress`.
@@ -238,7 +238,7 @@ Bronze stores messages exactly as received, so validation happens here, before e
 
 - **Rules are data, not code.** They are rows in `workspace.dq.validation_rules`
   (`rule_id, target_table, rule_name, rule_sql, action, is_active`), loaded from
-  `databricks/05_dq_rules.sql`. `rule_sql` is a condition a good row satisfies, such as `quantity > 0`.
+  `databricks/sql/dq_rules.sql`. `rule_sql` is a condition a good row satisfies, such as `quantity > 0`.
 - **How they are applied.** Silver reads the active rules for the table, puts the new typed rows in
   a staging table (`silver._dq_batch`), and counts the rows failing each rule. A row fails when the
   condition is false or NULL.
@@ -260,13 +260,13 @@ Bronze stores messages exactly as received, so validation happens here, before e
   version and then the good one. For this, four constraints are not enforced in Postgres
   (`orders.customer_id` and `order_items.order_id` may be NULL; `order_status` and `quantity` have no CHECK).
 
-Run `.venv-spark/bin/python databricks/run_sql.py databricks/05_dq_rules.sql` once, and again after editing the rules.
+Run `.venv-spark/bin/python databricks/run_sql.py databricks/sql/dq_rules.sql` once, and again after editing the rules.
 
 ## 9. Gold: business tables
 
-**Code:** `databricks/04_gold_star_schema_analytics.py` (Python that runs Spark SQL)
+**Code:** `databricks/pipeline/gold.py` (Python that runs Spark SQL)
 **Source:** the silver tables.
-**Run:** `.venv-spark/bin/python databricks/04_gold_star_schema_analytics.py`
+**Run:** `.venv-spark/bin/python databricks/pipeline/gold.py`
 
 | Gold table | One row per | Built from |
 |---|---|---|
@@ -313,9 +313,9 @@ sudo docker compose up -d                          # Postgres + Debezium
 .venv/bin/python simulator/simulator.py            # generate data; Ctrl+C to stop
 
 # Databricks side (whenever fresh data is wanted, at least once a day)
-.venv-spark/bin/python databricks/02_bronze_kafka_ingestion.py
-.venv-spark/bin/python databricks/03_silver_cdc_and_streams.py
-.venv-spark/bin/python databricks/04_gold_star_schema_analytics.py
+.venv-spark/bin/python databricks/pipeline/bronze.py
+.venv-spark/bin/python databricks/pipeline/silver.py
+.venv-spark/bin/python databricks/pipeline/gold.py
 ```
 
 One-time setup steps (topics, schemas, the Kafka connection test) are in [README.md](README.md).
@@ -325,7 +325,7 @@ only sends the instructions.
 
 ### Orchestration: the Databricks job
 
-`databricks/create_job.py` creates two jobs in the workspace:
+`databricks/ops/create_job.py` creates two jobs in the workspace:
 
 | Job | Tasks | Schedule |
 |---|---|---|
@@ -336,7 +336,7 @@ only sends the instructions.
 - A task starts only when the one before it succeeded, and is retried twice.
 - Only one run at a time, so two runs never write the same tables together.
 - A failed run emails the person who created the job.
-- Kafka settings come from the Databricks secret scope `ecom` (`databricks/setup_secrets.py`).
+- Kafka settings come from the Databricks secret scope `ecom` (`databricks/ops/setup_secrets.py`).
 - Both schedules are created paused. Unpause them in **Jobs & Pipelines** when the simulator and
   Kafka are running.
 
@@ -344,20 +344,20 @@ only sends the instructions.
 
 Every script records its run in `workspace.ops.pipeline_runs`: a row with status `running` at the
 start, then `success` or `failed` with rows read, rows written and the error text. The three layers
-of one job run share a `run_id`. `databricks/07_pipeline_status.py` prints the latest run of each
+of one job run share a `run_id`. `databricks/ops/pipeline_status.py` prints the latest run of each
 layer and how old the newest data is in bronze, silver and gold, and marks anything older than the
 limit as stale.
 
 ### Table maintenance
 
-`databricks/06_table_maintenance.py` runs `OPTIMIZE` (merges the many small files left by frequent
+`databricks/ops/table_maintenance.py` runs `OPTIMIZE` (merges the many small files left by frequent
 MERGEs) and `VACUUM` (removes files older than 7 days that are no longer used) on every table.
 VACUUM also removes old change records, so it is skipped when silver or gold has not completed a
 run in the last 6 days.
 
 ### Governance: customer personal data
 
-`databricks/08_governance.sql` puts column masks on `gold.dim_customers`: name, email and phone are
+`databricks/sql/governance.sql` puts column masks on `gold.dim_customers`: name, email and phone are
 shown in full only to members of the account group `pii_readers`; everyone else sees `F***`,
 `f***@example.com`, `******4803`. PII columns in silver and gold carry a `pii` tag. Analysts should
 be given the gold schema only, because bronze and silver hold the raw values.
@@ -396,7 +396,6 @@ Actions (`.github/workflows/tests.yml`) runs them on every push and pull request
 
 - Seller events are loaded into bronze but not used in silver or gold.
 - Rates above the current one have not been load-tested.
-- `.env.example` is missing, although the README refers to it.
 
 **Limits to remember:**
 

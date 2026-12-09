@@ -32,13 +32,13 @@ counted. Every rule's result for the run is written to dq.results.
 Why not foreachBatch: it runs custom Python inside a server-side sandbox, which failed to start on
 Databricks Free Edition when called through Databricks Connect. Plain SQL works in both modes.
 
-Local:      python databricks/03_silver_cdc_and_streams.py
-Workspace:  task `silver` of the job created by databricks/create_job.py.
+Local:      python databricks/pipeline/silver.py
+Workspace:  task `silver` of the job created by databricks/ops/create_job.py.
 """
 import os
 import sys
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)) if "__file__" in globals() else os.getcwd())
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))   # databricks/, where common.py is
 from common import CATALOG, RUN_ID, get_spark, pipeline_run  # noqa: E402
 
 BRONZE = f"{CATALOG}.bronze"

@@ -9,7 +9,50 @@ Python simulator ──► Postgres (Docker) ──► Debezium Server ──►
         └────────── clickstream + seller events ───────────────────┘
 ```
 
-The full design and the reasons behind it are in [IMPLEMENT.md](IMPLEMENT.md).
+How the pipeline works end to end is in [docs/PROJECT_PLAN.md](docs/PROJECT_PLAN.md); the design and the reasons behind it are in [docs/IMPLEMENT.md](docs/IMPLEMENT.md).
+
+## Project layout
+
+```text
+.
+├── README.md                    # How to set up and run
+├── .env.example                 # Template for Postgres, Aiven Kafka and Databricks settings (copy to .env)
+├── docker-compose.yml           # Local Postgres 16 (logical WAL) + Debezium Server 2.7
+├── certs/                       # Aiven project CA (ca.pem); never committed
+├── docs/
+│   ├── PROJECT_PLAN.md          # How the pipeline works, end to end
+│   └── IMPLEMENT.md             # Design blueprint and the reasons behind each decision
+├── postgres/
+│   └── schema.sql               # Multi-vendor e-commerce tables
+├── debezium/
+│   └── application.properties   # Debezium Server: Postgres source -> Aiven Kafka sink
+├── simulator/                   # Runs on the laptop
+│   ├── config.py                # Settings: connections, rates, weights
+│   ├── create_topics.py         # Creates the Kafka topics
+│   ├── seed_master_data.py      # Sellers, products, offers, inventory, customers
+│   ├── simulator.py             # Shoppers, sellers, order lifecycle, purger
+│   └── requirements.txt
+├── databricks/                  # Runs on Databricks (from the laptop or as a job)
+│   ├── common.py                # Shared: catalog, Kafka options, Spark session, run log
+│   ├── run_sql.py               # Runs a .sql file statement by statement
+│   ├── requirements-spark.txt
+│   ├── pipeline/                # The three layers, in run order
+│   │   ├── bronze.py            # Kafka -> raw Delta tables (Structured Streaming, availableNow)
+│   │   ├── silver.py            # Data quality, dedup, CDC merge, soft deletes, schema evolution, history
+│   │   └── gold.py              # Star schema and scorecards, incremental
+│   ├── sql/                     # Run with run_sql.py
+│   │   ├── setup_unity_catalog.sql   # Schemas, volume, bronze and silver tables (once)
+│   │   ├── dq_rules.sql              # Data quality rules (once, and after editing)
+│   │   └── governance.sql            # PII masks and tags (once, after the first gold run)
+│   └── ops/                     # Operating the pipeline
+│       ├── kafka_smoke_test.py  # Proves Databricks can reach Kafka
+│       ├── setup_secrets.py     # Kafka settings -> Databricks secret scope
+│       ├── create_job.py        # Creates the Databricks jobs
+│       ├── pipeline_status.py   # Last runs and data freshness
+│       └── table_maintenance.py # OPTIMIZE and VACUUM
+├── tests/                       # Unit tests (no Spark, Kafka or Postgres needed)
+└── .github/workflows/tests.yml  # Runs the tests on every push
+```
 
 ## What you need
 
@@ -84,15 +127,15 @@ sudo docker exec ecom-postgres psql -U ecom_user -d ecommerce -c \
 From VS Code or a terminal (compute runs on Databricks serverless):
 
 ```bash
-.venv-spark/bin/python databricks/00_kafka_smoke_test.py                                # once: proves Databricks can reach Kafka
-.venv-spark/bin/python databricks/run_sql.py databricks/01_setup_unity_catalog.sql      # once: schemas and tables
-.venv-spark/bin/python databricks/run_sql.py databricks/05_dq_rules.sql                 # once, and after editing the rules
-.venv-spark/bin/python databricks/02_bronze_kafka_ingestion.py                          # Kafka -> bronze
-.venv-spark/bin/python databricks/03_silver_cdc_and_streams.py                          # bronze -> silver
-.venv-spark/bin/python databricks/04_gold_star_schema_analytics.py   # silver -> gold
+.venv-spark/bin/python databricks/ops/kafka_smoke_test.py                                # once: proves Databricks can reach Kafka
+.venv-spark/bin/python databricks/run_sql.py databricks/sql/setup_unity_catalog.sql      # once: schemas and tables
+.venv-spark/bin/python databricks/run_sql.py databricks/sql/dq_rules.sql                 # once, and after editing the rules
+.venv-spark/bin/python databricks/pipeline/bronze.py                          # Kafka -> bronze
+.venv-spark/bin/python databricks/pipeline/silver.py                          # bronze -> silver
+.venv-spark/bin/python databricks/pipeline/gold.py   # silver -> gold
 ```
 
-Steps 02 to 04 are the regular refresh; each processes only what is new and then stops.
+Bronze, silver and gold are the regular refresh; each processes only what is new and then stops.
 
 | Layer | How it finds what is new |
 |---|---|
@@ -106,21 +149,21 @@ then recalculates the sessions and days that event belongs to. The simulator sen
 twice, 3% of events 15 to 45 minutes late and 0.3% of events 2 to 6 hours late
 (`SIM_VERY_LATE_EVENT_RATE` changes the last rate).
 
-Step 04 ends by printing how many keys changed in that run. To rebuild gold in full, run
-`TRUNCATE TABLE workspace.gold._cdf_progress` and then step 04.
+The gold script ends by printing how many keys changed in that run. To rebuild gold in full, run
+`TRUNCATE TABLE workspace.gold._cdf_progress` and then the gold script.
 
-Change Data Feed is switched on for every bronze and silver table by step 01. Delta then records
+Change Data Feed is switched on for every bronze and silver table by the setup script. Delta then records
 each inserted or updated row by table version, and each layer asks only for the changes after the
-version it last read. Run steps 03 and 04 at least once a week: the change records are cleaned up
+version it last read. Run silver and gold at least once a week: the change records are cleaned up
 with old table files after about 7 days, and a layer that falls further behind needs a full rebuild.
 
 ## Running inside Databricks (scheduled job)
 
 ```bash
-.venv-spark/bin/python databricks/setup_secrets.py        # once: Kafka settings -> secret scope `ecom`
+.venv-spark/bin/python databricks/ops/setup_secrets.py        # once: Kafka settings -> secret scope `ecom`
 git push origin dev                                        # the jobs run the code on GitHub, branch dev
-.venv-spark/bin/python databricks/create_job.py           # creates or updates both jobs (schedules paused)
-.venv-spark/bin/python databricks/create_job.py --run     # same, then runs the refresh once and waits
+.venv-spark/bin/python databricks/ops/create_job.py           # creates or updates both jobs (schedules paused)
+.venv-spark/bin/python databricks/ops/create_job.py --run     # same, then runs the refresh once and waits
 ```
 
 - `ecom_lakehouse_refresh`: bronze → silver → gold → status, every 30 minutes.
@@ -133,12 +176,12 @@ git push origin dev                                        # the jobs run the co
 
 | Feature | Where | How to see it |
 |---|---|---|
-| Run log | `workspace.ops.pipeline_runs` | `.venv-spark/bin/python databricks/07_pipeline_status.py` |
+| Run log | `workspace.ops.pipeline_runs` | `.venv-spark/bin/python databricks/ops/pipeline_status.py` |
 | History (SCD Type 2) | `silver.seller_offers_history`, `sellers_history`, `customer_addresses_history` | query below |
 | Soft deletes | `_is_deleted`, `_deleted_at` on the ten master-data silver tables | `SELECT * FROM workspace.silver.customer_addresses WHERE _is_deleted` |
 | Schema evolution | new source columns are added to silver automatically | `SELECT * FROM workspace.ops.schema_changes` |
-| Maintenance | OPTIMIZE and VACUUM on every table | `.venv-spark/bin/python databricks/06_table_maintenance.py` |
-| PII masking | masks on `gold.dim_customers` (name, email, phone) | `.venv-spark/bin/python databricks/run_sql.py databricks/08_governance.sql` (once, after the first gold run) |
+| Maintenance | OPTIMIZE and VACUUM on every table | `.venv-spark/bin/python databricks/ops/table_maintenance.py` |
+| PII masking | masks on `gold.dim_customers` (name, email, phone) | `.venv-spark/bin/python databricks/run_sql.py databricks/sql/governance.sql` (once, after the first gold run) |
 | Unit tests | `tests/`, run by GitHub Actions on every push | `.venv-spark/bin/python -m pytest -q` |
 
 ```sql
@@ -158,7 +201,7 @@ After changing `debezium/application.properties`, restart Debezium: `sudo docker
 
 ## Rules that protect your data
 
-- **Run step 02 at least once a day while the simulator is running.** The simulator deletes old
+- **Run the bronze script at least once a day while the simulator is running.** The simulator deletes old
   orders from Postgres once Debezium has sent them to Kafka, and Aiven's free tier keeps Kafka data
   for only a few days. Anything not read into bronze before it expires is gone.
 - **Reset both Docker volumes together** with `sudo docker compose down -v`. Removing only one
@@ -175,7 +218,7 @@ If the Aiven service is replaced (for example the free service expired):
 2. `.venv/bin/python simulator/create_topics.py`
 3. `sudo docker compose up -d --force-recreate debezium`
 4. Delete the three `bronze_*` folders in the `workspace.bronze.checkpoints` volume. They hold
-   positions in the old Kafka; without this step 02 fails.
+   positions in the old Kafka; without this the bronze script fails.
 
 Silver and gold need no reset: they track progress by Delta table version, not by Kafka position.
 Debezium continues from its saved position in Postgres and sends what it could not deliver.
@@ -184,7 +227,7 @@ Debezium continues from its saved position in Postgres and sends what it could n
 
 Silver checks every new row before loading it. The rules are rows in the table
 `workspace.dq.validation_rules`, not code, so a rule is added or changed without touching the pipeline.
-They are kept in `databricks/05_dq_rules.sql`; edit that file and run it again.
+They are kept in `databricks/sql/dq_rules.sql`; edit that file and run it again.
 
 - `rule_sql` is a condition a good row satisfies, for example `quantity > 0`. A row fails when it is false or NULL.
 - `action = quarantine`: the row goes to `workspace.dq.quarantine` (with the rules it failed and the raw message) and is not loaded.

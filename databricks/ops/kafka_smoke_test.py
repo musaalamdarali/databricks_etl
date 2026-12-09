@@ -2,30 +2,18 @@
 
 Reads a handful of records from each data topic with a plain batch read.
 If this times out, Free Edition is blocking the Aiven endpoint and Bronze must use
-the file-landing fallback (IMPLEMENT.md, section 8) instead of the Kafka source.
+the file-landing fallback (docs/IMPLEMENT.md, section 8) instead of the Kafka source.
 
-Local:      python databricks/00_kafka_smoke_test.py
-Workspace:  run this file from the Git folder.
+Local:      python databricks/ops/kafka_smoke_test.py
+Workspace:  run it as a one-off job task if needed.
 """
 import os
 import sys
 
-try:
-    from dotenv import find_dotenv, load_dotenv
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))   # databricks/, where common.py is
+from common import TOPIC_CDC, TOPIC_CLICKSTREAM, TOPIC_SELLER_EVENTS, get_spark, kafka_options  # noqa: E402
 
-    load_dotenv(find_dotenv(usecwd=True))
-except ImportError:
-    pass
-
-try:
-    spark  # Already initialized inside Databricks Workspace
-except NameError:
-    from databricks.connect import DatabricksSession
-
-    spark = DatabricksSession.builder.serverless(True).getOrCreate()
-
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)) if "__file__" in globals() else os.getcwd())
-from common import TOPIC_CDC, TOPIC_CLICKSTREAM, TOPIC_SELLER_EVENTS, kafka_options  # noqa: E402
+spark = get_spark()
 
 for topic in (TOPIC_CDC, TOPIC_CLICKSTREAM, TOPIC_SELLER_EVENTS):
     df = (

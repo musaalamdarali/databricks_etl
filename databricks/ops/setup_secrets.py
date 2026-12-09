@@ -1,9 +1,9 @@
 """Copy the Aiven Kafka settings from the local .env into the Databricks secret scope `ecom`.
 
-Only needed for running the scripts INSIDE the workspace (Git folder or scheduled job), where
+Only needed for running the scripts INSIDE the workspace (scheduled job), where
 there is no .env file. Local runs through Databricks Connect read .env directly.
 
-Usage:  python databricks/setup_secrets.py
+Usage:  python databricks/ops/setup_secrets.py
 """
 import os
 from pathlib import Path

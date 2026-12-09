@@ -164,7 +164,7 @@ VERY_LATE_EVENT_RATE = float(os.getenv("SIM_VERY_LATE_EVENT_RATE", "0.003"))   #
 VERY_LATE_EVENT_MINUTES = (120, 360)
 DUPLICATE_EVENT_RATE = 0.01        # same event_id sent twice
 # Share of click events, new orders and new order items written with one deliberate defect, so the
-# data quality rules in Databricks (databricks/05_dq_rules.sql) have something to catch. 0 = clean data.
+# data quality rules in Databricks (databricks/sql/dq_rules.sql) have something to catch. 0 = clean data.
 BAD_DATA_RATE = float(os.getenv("SIM_BAD_DATA_RATE", "0.05"))
 PRODUCT_POPULARITY_SKEW = 0.9      # Zipf exponent: higher = sales concentrated in fewer products
 BUY_BOX_CLICK_SHARE = 0.75         # shoppers mostly see the buy-box winner's offer

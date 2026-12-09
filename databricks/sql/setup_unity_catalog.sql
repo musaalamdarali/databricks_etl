@@ -1,7 +1,7 @@
 -- Unity Catalog setup: schemas, checkpoint volume, Bronze and Silver Delta tables.
 -- Safe to re-run (everything is IF NOT EXISTS).
 -- The catalog is set once here; Free Edition's default catalog is `workspace`.
--- Local:      python databricks/run_sql.py databricks/01_setup_unity_catalog.sql
+-- Local:      python databricks/run_sql.py databricks/sql/setup_unity_catalog.sql
 -- Workspace:  open in the SQL editor and run all.
 
 USE CATALOG workspace;
@@ -209,7 +209,7 @@ ALTER TABLE silver.support_tickets SET TBLPROPERTIES (delta.enableChangeDataFeed
 ALTER TABLE silver.marketing_spend SET TBLPROPERTIES (delta.enableChangeDataFeed = true);
 
 -- =====================================================================
--- Data quality: rules live in a table, not in the code (seeded by 05_dq_rules.sql)
+-- Data quality: rules live in a table, not in the code (seeded by sql/dq_rules.sql)
 -- =====================================================================
 CREATE SCHEMA IF NOT EXISTS dq;
 

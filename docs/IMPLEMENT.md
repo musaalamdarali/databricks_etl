@@ -20,32 +20,47 @@ Build an end-to-end, multi-vendor e-commerce data engineering pipeline operating
 ---
 
 ## 2. Target Repository Structure
-Claude Code must create the following directory and file layout:
+Current layout:
 
 ```text
-ecommerce-lakehouse/
-├── .env.example                 # Template for Aiven Kafka, Postgres & Databricks Connect credentials
-├── .gitignore                   # Ignores .env and certs/
-├── certs/                       # Aiven project CA (ca.pem) downloaded by the user; never committed
+.
+├── README.md                    # How to set up and run
+├── .env.example                 # Template for Postgres, Aiven Kafka and Databricks settings (copy to .env)
 ├── docker-compose.yml           # Local Postgres 16 (logical WAL) + Debezium Server 2.7
+├── certs/                       # Aiven project CA (ca.pem); never committed
+├── docs/
+│   ├── PROJECT_PLAN.md          # How the pipeline works, end to end
+│   └── IMPLEMENT.md             # Design blueprint and the reasons behind each decision
 ├── postgres/
-│   └── schema.sql               # Complete multi-vendor e-commerce DDL
+│   └── schema.sql               # Multi-vendor e-commerce tables
 ├── debezium/
-│   └── application.properties   # Debezium Server config (Postgres source -> Aiven Kafka sink)
-├── simulator/
-│   ├── requirements.txt         # confluent-kafka, psycopg2-binary, faker, python-dotenv
-│   ├── config.py                # Loads environment variables, simulation weights and rate limits
-│   ├── create_topics.py         # Pre-creates the 4 Kafka topics (2 partitions each)
-│   ├── seed_master_data.py      # Seeds sellers, categories, products, variants, offers, inventory, customers
-│   └── simulator.py             # Multi-threaded simulator (Direct Kafka streams + Postgres CDC + Physical Disk Cleanup)
-└── databricks/
-    ├── requirements-spark.txt            # databricks-connect (for local VS Code -> Databricks Spark execution)
-    ├── 00_kafka_smoke_test.py            # Step 0: proves serverless can reach Aiven Kafka
-    ├── 01_setup_unity_catalog.sql        # Creates bronze, silver, gold schemas & checkpoint volume
-    ├── 02_bronze_kafka_ingestion.py      # Spark Structured Streaming from Aiven Kafka (trigger availableNow=True)
-    ├── 03_silver_cdc_and_streams.py      # Delta MERGE upserts for Debezium CDC + Clickstream deduplication
-    ├── 04_gold_star_schema_analytics.py  # Dimensional Star Schema (dim_*, fact_*, seller scorecards, funnel)
-    └── 05_dq_rules.sql                   # Data quality rules, loaded into {catalog}.dq.validation_rules
+│   └── application.properties   # Debezium Server: Postgres source -> Aiven Kafka sink
+├── simulator/                   # Runs on the laptop
+│   ├── config.py                # Settings: connections, rates, weights
+│   ├── create_topics.py         # Creates the Kafka topics
+│   ├── seed_master_data.py      # Sellers, products, offers, inventory, customers
+│   ├── simulator.py             # Shoppers, sellers, order lifecycle, purger
+│   └── requirements.txt
+├── databricks/                  # Runs on Databricks (from the laptop or as a job)
+│   ├── common.py                # Shared: catalog, Kafka options, Spark session, run log
+│   ├── run_sql.py               # Runs a .sql file statement by statement
+│   ├── requirements-spark.txt
+│   ├── pipeline/                # The three layers, in run order
+│   │   ├── bronze.py            # Kafka -> raw Delta tables (Structured Streaming, availableNow)
+│   │   ├── silver.py            # Data quality, dedup, CDC merge, soft deletes, schema evolution, history
+│   │   └── gold.py              # Star schema and scorecards, incremental
+│   ├── sql/                     # Run with run_sql.py
+│   │   ├── setup_unity_catalog.sql   # Schemas, volume, bronze and silver tables (once)
+│   │   ├── dq_rules.sql              # Data quality rules (once, and after editing)
+│   │   └── governance.sql            # PII masks and tags (once, after the first gold run)
+│   └── ops/                     # Operating the pipeline
+│       ├── kafka_smoke_test.py  # Proves Databricks can reach Kafka
+│       ├── setup_secrets.py     # Kafka settings -> Databricks secret scope
+│       ├── create_job.py        # Creates the Databricks jobs
+│       ├── pipeline_status.py   # Last runs and data freshness
+│       └── table_maintenance.py # OPTIMIZE and VACUUM
+├── tests/                       # Unit tests (no Spark, Kafka or Postgres needed)
+└── .github/workflows/tests.yml  # Runs the tests on every push
 ```
 
 ---
@@ -248,18 +263,18 @@ Runs **4 concurrent daemon threads**. **Each thread owns its own Postgres connec
 
 ## 7. Databricks Delta Lake Medallion Pipelines (`databricks/`)
 
-### 0. Connectivity Gate (`00_kafka_smoke_test.py`)
+### 0. Connectivity Gate (`databricks/ops/kafka_smoke_test.py`)
 - A batch `spark.read.format("kafka")` of a few records from `ecommerce.clickstream`. **Run this before building anything else in this section.** If it times out, Free Edition is blocking the Aiven endpoint; switch Bronze to the fallback in Section 8.
 
-### A. Unity Catalog & Storage Setup (`01_setup_unity_catalog.sql`)
+### A. Unity Catalog & Storage Setup (`databricks/sql/setup_unity_catalog.sql`)
 - Creates `{catalog}.bronze`, `{catalog}.silver`, and `{catalog}.gold` schemas plus `/Volumes/{catalog}/bronze/checkpoints` for streaming state.
 - Defines Delta tables with **Liquid Clustering (`CLUSTER BY`)** on high-cardinality filter keys (`seller_id`, `order_date`, `customer_id`). `order_date` is a derived column (`CAST(created_at AS DATE)`), not a source column.
 
-### B. Bronze Layer (`02_bronze_kafka_ingestion.py`)
+### B. Bronze Layer (`databricks/pipeline/bronze.py`)
 - **Stream 1 (Direct Events):** Reads `ecommerce.clickstream` and `ecommerce.seller_events` from Aiven Kafka and appends raw JSON payloads + Kafka metadata (`topic`, `partition`, `offset`, `timestamp`) into `{catalog}.bronze.clickstream_raw` and `{catalog}.bronze.seller_events_raw`.
 - **Stream 2 (Unified Debezium CDC):** Subscribes to the single topic `ecom_cdc.all` and appends raw key/value + Kafka metadata into `{catalog}.bronze.cdc_postgres_raw`.
 
-### C. Silver Layer (`03_silver_cdc_and_streams.py`)
+### C. Silver Layer (`databricks/pipeline/silver.py`)
 - **Clickstream Deduplication:** an incremental batch job in plain Spark SQL. It takes the Bronze rows not processed before (read through Delta Change Data Feed: `table_changes` on the Bronze table from the last version applied, kept in `silver._cdf_progress`, to the current version), parses the JSON, keeps one copy per `event_id`, and runs `MERGE INTO {catalog}.silver.clickstream_events ... ON event_id WHEN NOT MATCHED THEN INSERT`. *Reason for a MERGE instead of a watermarked stream: a watermark removes duplicates only within its time limit and silently drops events that are later than it; the MERGE has no time limit, so one mechanism covers both.*
 - **Late-arriving data:**
   - *Clickstream:* a late event is new to Silver whenever it arrives, so the MERGE inserts it however late it is.
@@ -270,7 +285,7 @@ Runs **4 concurrent daemon threads**. **Each thread owns its own Postgres connec
   2. For each of the **20** tables: filters to `op IN ('c', 'u', 'r')`, keeps the row with the highest `source.lsn` per primary key (tie-break: Kafka `offset`; `ts_ms` is **not** used because all changes in one transaction share it), and casts types (decimal strings to `DECIMAL`, ISO-8601 strings to `TIMESTAMP`, epoch-day integers to `DATE`).
   3. Executes Delta `MERGE INTO {catalog}.silver.<table>` storing `_lsn`, with `WHEN MATCHED AND s._lsn > t._lsn THEN UPDATE` and `WHEN NOT MATCHED THEN INSERT`, so replays never overwrite newer state.
   4. Advances the checkpoint to exactly what was staged.
-- **Config-driven data quality:** rules are rows in `{catalog}.dq.validation_rules` (`rule_id, target_table, rule_name, rule_sql, action, is_active`), seeded from `05_dq_rules.sql`. Before each MERGE, `check_quality()` stages the new typed rows in `{catalog}.silver._dq_batch` and evaluates every active rule for the table (a row fails when `rule_sql` is false or NULL).
+- **Config-driven data quality:** rules are rows in `{catalog}.dq.validation_rules` (`rule_id, target_table, rule_name, rule_sql, action, is_active`), seeded from `databricks/sql/dq_rules.sql`. Before each MERGE, `check_quality()` stages the new typed rows in `{catalog}.silver._dq_batch` and evaluates every active rule for the table (a row fails when `rule_sql` is false or NULL).
   - `action = 'quarantine'`: failing rows are written to `{catalog}.dq.quarantine` (keyed by Kafka partition, offset and timestamp, with `failed_rules` and the raw payload) and excluded from the MERGE. `action = 'warn'`: rows are loaded and counted.
   - One row per rule per run is appended to `{catalog}.dq.results` (`rows_checked`, `rows_failed`, `status`).
   - A rule that fails to evaluate is recorded with status `error` and skipped, so a bad rule never stops the load.
@@ -279,10 +294,10 @@ Runs **4 concurrent daemon threads**. **Each thread owns its own Postgres connec
 - **Soft deletes:** `op = 'd'` events mark the row (`_is_deleted`, `_deleted_at`) in the ten tables of `SOFT_DELETE_TABLES`; deletes on the ten purged tables are ignored.
 - **Schema evolution:** `evolve_schema()` infers the fields of the incoming `after` JSON (`schema_of_json_agg`), adds missing columns to the Silver table and logs them in `{catalog}.ops.schema_changes`.
 - **SCD Type 2:** `run_history()` maintains `seller_offers_history`, `sellers_history`, `customer_addresses_history` (`valid_from`, `valid_to`, `is_current`) with one MERGE per table; a new version only when a tracked column changes; own progress source `scd2`.
-- **Run log:** every script wraps its work in `pipeline_run()` (`common.py`), which writes `{catalog}.ops.pipeline_runs`; `07_pipeline_status.py` reports last runs and freshness.
-- **Maintenance / governance / orchestration / tests:** `06_table_maintenance.py`, `08_governance.sql` (column masks + PII tags on `gold.dim_customers`), `create_job.py` (Databricks jobs from Git source, serverless), `tests/` + `.github/workflows/tests.yml`.
+- **Run log:** every script wraps its work in `pipeline_run()` (`common.py`), which writes `{catalog}.ops.pipeline_runs`; `databricks/ops/pipeline_status.py` reports last runs and freshness.
+- **Maintenance / governance / orchestration / tests:** `databricks/ops/table_maintenance.py`, `databricks/sql/governance.sql` (column masks + PII tags on `gold.dim_customers`), `databricks/ops/create_job.py` (Databricks jobs from Git source, serverless), `tests/` + `.github/workflows/tests.yml`.
 
-### D. Gold Layer Dimensional Star Schema (`04_gold_star_schema_analytics.py`)
+### D. Gold Layer Dimensional Star Schema (`databricks/pipeline/gold.py`)
 - **Dimensions:** `{catalog}.gold.dim_sellers`, `{catalog}.gold.dim_customers`, `{catalog}.gold.dim_products_variants`. These reflect current state only; history is kept in the Silver `*_history` tables (SCD Type 2).
 - **Facts:** `{catalog}.gold.fact_sessions` (one row per clickstream session: funnel steps reached, orders and revenue) and `{catalog}.gold.fact_order_items` (line-item GMV, discount amount, platform commission fee, net seller payout, and shipment SLA breach flag).
   - Order-level `discount_amount` is allocated to line items pro rata: `discount * (quantity * unit_price) / gross_amount`.
@@ -290,7 +305,7 @@ Runs **4 concurrent daemon threads**. **Each thread owns its own Postgres connec
   - `{catalog}.gold.agg_seller_scorecard` (cancellation rate, SLA breach %, return rate, average review rating, total net payout).
   - `{catalog}.gold.agg_funnel_conversion` (session-to-order conversion by `utm_source`, calculated from `gold.fact_sessions`, which joins `silver.clickstream_events` to `silver.orders` on `session_id`; ROAS = attributed `net_amount` / `marketing_spend.spend_amount` per `utm_source` and day).
 - **Incremental refresh (no full rebuilds):**
-  1. The query that defines each Gold table is written once, in `GOLD_QUERIES` in `04_gold_star_schema_analytics.py`. No views are used.
+  1. The query that defines each Gold table is written once, in `GOLD_QUERIES` in `databricks/pipeline/gold.py`. No views are used.
   2. Change Data Feed is enabled on every Bronze and Silver table (`delta.enableChangeDataFeed`). The script reads, per Silver table, the last version processed (`gold._cdf_progress`) and selects the rows inserted or updated since then with `table_changes`; on the first run it takes the whole table.
   3. `gold._changed_*` tables list the keys touched by those rows (for example an order line changes when the line, its order, payment, shipment, payout or return changes).
   4. Each table is `MERGE`d from its defining query filtered to those keys. Aggregates are recalculated only for the affected sellers and days.
@@ -300,15 +315,15 @@ Runs **4 concurrent daemon threads**. **Each thread owns its own Postgres connec
 ---
 
 ## 8. Fallback if Databricks Cannot Reach Kafka
-Only build this if `00_kafka_smoke_test.py` fails.
+Only build this if `databricks/ops/kafka_smoke_test.py` fails.
 - Add `bridge/kafka_to_volume.py`: a local Python consumer (consumer group with committed offsets) that reads the three data topics, writes newline-delimited JSON batches (value + topic/partition/offset/timestamp), and uploads them to `/Volumes/{catalog}/bronze/landing/<topic>/` with the Databricks SDK Files API. Offsets are committed only after a successful upload.
-- `02_bronze_kafka_ingestion.py` then uses Auto Loader (`cloudFiles`, `availableNow=True`) on the landing folders instead of the Kafka source. Bronze table shapes, Silver and Gold are unchanged.
+- `databricks/pipeline/bronze.py` then uses Auto Loader (`cloudFiles`, `availableNow=True`) on the landing folders instead of the Kafka source. Bronze table shapes, Silver and Gold are unchanged.
 - In this mode the bridge must run at least daily, for the same retention reason as the Bronze job.
 
 ---
 
 ## 9. Execution Order & Verification Checklist for Claude Code
-0. **Gate checks (before any pipeline code):** create the Aiven service, download `ca.pem`, run `create_topics.py`, produce a few test messages, and run `00_kafka_smoke_test.py`. Confirm the current Aiven free-tier throughput and retention figures in the Aiven console. Decide Kafka source vs. Section 8 fallback.
+0. **Gate checks (before any pipeline code):** create the Aiven service, download `ca.pem`, run `create_topics.py`, produce a few test messages, and run `databricks/ops/kafka_smoke_test.py`. Confirm the current Aiven free-tier throughput and retention figures in the Aiven console. Decide Kafka source vs. Section 8 fallback.
 1. **Infrastructure & Database:** Generate `.env.example`, `.gitignore`, `docker-compose.yml`, `postgres/schema.sql`, and `debezium/application.properties`.
 2. **Data Simulation Engine:** Generate `simulator/requirements.txt`, `simulator/config.py`, `simulator/create_topics.py`, `simulator/seed_master_data.py`, and `simulator/simulator.py`.
 3. **Spark & Databricks Medallion:** Generate `databricks/requirements-spark.txt` and all Medallion scripts (`00` through `04`) with dual-mode `DatabricksSession` support.

@@ -1,12 +1,12 @@
 """Run a .sql file statement by statement through Databricks Connect.
 
-Usage:  python databricks/run_sql.py databricks/01_setup_unity_catalog.sql
+Usage:  python databricks/run_sql.py databricks/sql/setup_unity_catalog.sql
 """
 import os
 import sys
 import time
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)) if "__file__" in globals() else os.getcwd())
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from common import get_spark  # noqa: E402
 
 

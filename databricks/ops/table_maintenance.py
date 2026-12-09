@@ -8,14 +8,14 @@ Safety: Silver and Gold read Change Data Feed, and VACUUM also removes change re
 the retention period. If Silver or Gold has not completed a run in the last 6 days, VACUUM is
 skipped so that the changes they have not read yet are not lost (use --force to vacuum anyway).
 
-Run about once a day:  python databricks/06_table_maintenance.py
-Workspace:             job `ecom_lakehouse_maintenance` created by databricks/create_job.py.
+Run about once a day:  python databricks/ops/table_maintenance.py
+Workspace:             job `ecom_lakehouse_maintenance` created by databricks/ops/create_job.py.
 """
 import os
 import sys
 import time
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)) if "__file__" in globals() else os.getcwd())
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))   # databricks/, where common.py is
 from common import CATALOG, get_spark, pipeline_run  # noqa: E402
 
 SCHEMAS = ["bronze", "silver", "gold", "dq", "ops"]

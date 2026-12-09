@@ -20,17 +20,17 @@ Dimensions hold current state only; the history of prices, seller tiers and addr
 silver.*_history tables (SCD Type 2). A deleted address is ignored when picking a customer's city.
 Time is compressed in the simulator, so order-to-delivery durations are minutes, not days.
 
-Run:           python databricks/04_gold_star_schema_analytics.py
-Check:         python databricks/04_gold_star_schema_analytics.py --check
+Run:           python databricks/pipeline/gold.py
+Check:         python databricks/pipeline/gold.py --check
                (compares every Gold table with a full recalculation; changes nothing)
 Full refresh:  TRUNCATE TABLE workspace.gold._cdf_progress;  then run.
-Workspace:     task `gold` of the job created by databricks/create_job.py.
+Workspace:     task `gold` of the job created by databricks/ops/create_job.py.
 """
 import os
 import sys
 import time
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)) if "__file__" in globals() else os.getcwd())
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))   # databricks/, where common.py is
 from common import CATALOG, get_spark, pipeline_run  # noqa: E402
 
 spark = None  # set in main()
@@ -378,7 +378,7 @@ def check():
     """Compare every Gold table with a full recalculation of its query. Changes nothing."""
     print(f"{'gold table':26}{'rows':>9}{'only in table':>15}{'only in full calc':>19}")
     clean = True
-    # Columns with a mask (see 08_governance.sql) read differently depending on who runs the check,
+    # Columns with a mask (see sql/governance.sql) read differently depending on who runs the check,
     # so they are left out of the comparison.
     masked = {}
     for row in spark.sql("""SELECT table_name, column_name FROM information_schema.column_masks

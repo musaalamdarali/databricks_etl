@@ -9,9 +9,9 @@ before it succeeded. A failed run sends an email to the user who created the job
 Both schedules are created PAUSED: start them in the Jobs UI (or with --unpause) when the simulator
 and Kafka are running, otherwise they only burn free-tier quota.
 
-Before the first run:  python databricks/setup_secrets.py   (Kafka settings -> secret scope `ecom`)
+Before the first run:  python databricks/ops/setup_secrets.py   (Kafka settings -> secret scope `ecom`)
 
-Usage:  python databricks/create_job.py [--unpause] [--run]
+Usage:  python databricks/ops/create_job.py [--unpause] [--run]
         --run starts the refresh job once and waits for the result.
 """
 import os
@@ -20,7 +20,7 @@ import sys
 from databricks.sdk import WorkspaceClient
 from databricks.sdk.service import compute, jobs
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import common  # noqa: E402,F401  (loads .env)
 
 GIT_URL = os.getenv("PIPELINE_GIT_URL", "https://github.com/musaalamdarali/databricks_etl")
@@ -72,13 +72,13 @@ def main():
     run_id = ["--run-id", "{{job.run_id}}"]         # the three layers of one run share this id in ops.pipeline_runs
 
     refresh = upsert(client, job_settings("ecom_lakehouse_refresh", [
-        task("bronze", "databricks/02_bronze_kafka_ingestion.py", parameters=run_id),
-        task("silver", "databricks/03_silver_cdc_and_streams.py", depends_on="bronze", parameters=run_id),
-        task("gold", "databricks/04_gold_star_schema_analytics.py", depends_on="silver", parameters=run_id),
-        task("status", "databricks/07_pipeline_status.py", depends_on="gold"),
+        task("bronze", "databricks/pipeline/bronze.py", parameters=run_id),
+        task("silver", "databricks/pipeline/silver.py", depends_on="bronze", parameters=run_id),
+        task("gold", "databricks/pipeline/gold.py", depends_on="silver", parameters=run_id),
+        task("status", "databricks/ops/pipeline_status.py", depends_on="gold"),
     ], cron="0 0/30 * * * ?", paused=paused, email=email))
     upsert(client, job_settings("ecom_lakehouse_maintenance", [
-        task("maintenance", "databricks/06_table_maintenance.py"),
+        task("maintenance", "databricks/ops/table_maintenance.py"),
     ], cron="0 30 3 * * ?", paused=paused, email=email))
 
     if "--run" in sys.argv:

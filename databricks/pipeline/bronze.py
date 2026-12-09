@@ -9,13 +9,13 @@ Run this at least once a day: Aiven free-tier retention is short, and anything t
 before it is read here is lost. If that ever happens the stream fails loudly (failOnDataLoss)
 rather than skipping the gap silently.
 
-Local:      python databricks/02_bronze_kafka_ingestion.py
-Workspace:  task `bronze` of the job created by databricks/create_job.py.
+Local:      python databricks/pipeline/bronze.py
+Workspace:  task `bronze` of the job created by databricks/ops/create_job.py.
 """
 import os
 import sys
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)) if "__file__" in globals() else os.getcwd())
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))   # databricks/, where common.py is
 from common import (CATALOG, TOPIC_CDC, TOPIC_CLICKSTREAM, TOPIC_SELLER_EVENTS,  # noqa: E402
                     get_spark, kafka_options, pipeline_run)
 

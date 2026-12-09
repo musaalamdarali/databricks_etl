@@ -224,7 +224,7 @@ def guarded(name, fn, *args):
 # Worker 1: clickstream and funnel
 # ---------------------------------------------------------------------------
 # ---------------------------------------------------------------------------
-# Deliberately bad data: each defect breaks one data quality rule (rule id in databricks/05_dq_rules.sql)
+# Deliberately bad data: each defect breaks one data quality rule (rule id in databricks/sql/dq_rules.sql)
 # ---------------------------------------------------------------------------
 CLICK_DEFECTS = ["CE01", "CE02", "CE03", "CE04", "CE05", "CE06"]
 ORDER_DEFECTS = ["OR01", "OR02", "OR03", "OR04", "OR05"]

@@ -4,12 +4,12 @@ Prints the latest run of every layer from ops.pipeline_runs, then the age of the
 Bronze, Silver and Gold. With --strict the script fails (exit code 1) when the latest run of a layer
 failed or data is older than --max-age-minutes (default 120), so a job can alert on it.
 
-Run:  python databricks/07_pipeline_status.py [--strict] [--max-age-minutes 120]
+Run:  python databricks/ops/pipeline_status.py [--strict] [--max-age-minutes 120]
 """
 import os
 import sys
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)) if "__file__" in globals() else os.getcwd())
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))   # databricks/, where common.py is
 from common import CATALOG, arg_value, get_spark  # noqa: E402
 
 # (layer, what, table, timestamp column): the newest value of the column says how fresh the table is.

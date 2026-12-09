@@ -1,5 +1,5 @@
 -- Data quality rules for the Silver layer. This file is the source of truth: edit it and re-run.
--- Local:  python databricks/run_sql.py databricks/05_dq_rules.sql
+-- Local:  python databricks/run_sql.py databricks/sql/dq_rules.sql
 --
 -- rule_sql  a condition a GOOD row satisfies, using the Silver column names of target_table
 --           (clickstream rules may also use kafka_timestamp). A row where it is false or NULL fails.
